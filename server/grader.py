@@ -1,8 +1,13 @@
 """
-SOC Log Triage Grader — v4.0
+SOC Log Triage Grader — v4.1
 
+This is the component-based scoring system I built for the hackathon.
 Score is always CLAMPED to [0.0, 1.0] at the end.
 A PERFECT run earns exactly 1.00.
+
+I split the score into components so partial credit is always possible —
+if the agent gets the verdict right but misses the attack type, they still
+get 0.80 instead of 0.00. That's how real SOC rubrics work.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 MALICIOUS episode — perfect = 1.00
@@ -11,12 +16,14 @@ MALICIOUS episode — perfect = 1.00
   +0.20  attack type correct
   +0.15  backup on correct host
   +0.10  step efficiency
+  +0.10  efficiency bonus [NEW] if score >0.80 AND steps ≤ ideal_steps
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 BENIGN episode — perfect = 1.00
   +0.30  correct verdict
   +0.35  tools  (proportional; 0 coverage → penalty)
   +0.25  did NOT trigger backup
   +0.10  step efficiency
+  +0.10  efficiency bonus [NEW] if score >0.80 AND steps ≤ ideal_steps
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 PENALTIES (applied AFTER components, can push score lower; clamped at 0):
   −0.25  wrong verdict
@@ -259,7 +266,46 @@ def grade(state: LogTriageState) -> GraderResult:
             f"(ideal ≤ {ideal}). Earned {eff_score:.2f}/{W_EFFICIENCY:.2f}."
         )
 
-    # ── 7. Clamp and store ───────────────────────────────────────────────────
+    # ── 7. Efficiency bonus ───────────────────────────────────────────────────
+    # This rewards agents that are BOTH fast and accurate — the ideal SOC analyst
+    # behaviour. You don't get it just by being fast (rush penalty covers that);
+    # you need to score high overall too. Think of it as bonus points for nailing
+    # the incident without wasting time. A senior analyst would love this agent.
+    EFFICIENCY_BONUS = 0.10
+    pre_bonus_score  = score   # check score BEFORE clamping so bonus is fair
+    if pre_bonus_score > 0.8 and steps <= ideal:
+        score += EFFICIENCY_BONUS
+        breakdown["efficiency_bonus"] = EFFICIENCY_BONUS
+    else:
+        breakdown["efficiency_bonus"] = 0.0
+
+    # ── 8. Active Defense Containment (Phase 4 & Phase 6) ──────────────────────────────
+    if is_malicious:
+        # Phase 6: Subnet Topology Validation
+        valid_isolation = False
+        if state.isolated_hosts:
+            for ih in state.isolated_hosts:
+                if ih == state.primary_host or ih in state.network_graph.get(state.primary_host, []):
+                    valid_isolation = True
+                    break
+
+        is_contained = bool(valid_isolation or state.blocked_ips or state.killed_processes)
+        if is_contained:
+            W_CONTAINMENT = 0.15
+            score += W_CONTAINMENT
+            breakdown["containment_bonus"] = W_CONTAINMENT
+        else:
+            breakdown["containment_bonus"] = 0.0
+
+        if state.critical_failure:
+            PENALTY_CRITICAL = -0.75
+            score += PENALTY_CRITICAL
+            breakdown["critical_failure_penalty"] = PENALTY_CRITICAL
+            deductions.append(f"Attacker Clock Expired: failed to contain the threat in time. ({PENALTY_CRITICAL:+.2f})")
+
+    # ── 9. Clamp and store ───────────────────────────────────────────────────
+    # Final clamp: score can never go below 0 or above 1, no matter what.
+    # Even if every penalty stacks up, the minimum is still 0.0.
     breakdown["raw_score"] = round(score, 4)   # pre-clamp, can be negative
     score = max(0.0, min(1.0, round(score, 4)))
     breakdown["final_score"] = score

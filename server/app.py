@@ -1,8 +1,9 @@
 import os
+import threading
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import RedirectResponse
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from models import LogTriageAction, LogTriageObservation, LogTriageState, DifficultyTier
 from server.environment import SocLogTriageEnvironment
@@ -23,7 +24,14 @@ def root():
     return RedirectResponse(url="/docs")
 
 
+@app.get("/web", include_in_schema=False)
+def web_ui():
+    """OpenEnv standard /web redirect — points to API docs."""
+    return RedirectResponse(url="/docs")
+
+
 _ENV: Optional[SocLogTriageEnvironment] = None
+_ENV_LOCK = threading.Lock()  # guards writes to the global _ENV singleton
 
 
 @app.get("/health")
@@ -45,10 +53,28 @@ def reset(tier_filter: Optional[str] = None):
     """
     global _ENV
     actual_filter = None if tier_filter in (None, "all") else tier_filter
-    _ENV = SocLogTriageEnvironment(tier_filter=actual_filter)
-    obs = _ENV.reset()
+    with _ENV_LOCK:
+        _ENV = SocLogTriageEnvironment(tier_filter=actual_filter)
+        obs = _ENV.reset()
     return obs
 
+
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    """Gracefully handle malformed LLM outputs with a negative reward instead of a hard crash."""
+    error_msg = f"Invalid action format: {exc.errors()}"
+    return JSONResponse(
+        status_code=400,
+        content={
+            "observation": {"error_message": error_msg},
+            "reward": -0.05,
+            "done": False,
+            "info": {}
+        }
+    )
 
 @app.post("/step")
 def step(action: LogTriageAction):
@@ -56,6 +82,10 @@ def step(action: LogTriageAction):
     global _ENV
     if not _ENV:
         raise HTTPException(status_code=400, detail="No active episode. Call /reset first.")
+    
+    if _ENV.state().verdict_submitted:
+        raise HTTPException(status_code=400, detail="Episode complete. Call /reset to start a new episode.")
+
     result = _ENV.step(action)
     return {
         "observation": result.observation.model_dump(),
@@ -103,7 +133,7 @@ def tasks():
     return {
         "tasks": [
             {
-                "id":          "easy",
+                "id":          "alert_triage",
                 "name":        "Easy — Obvious C2 Beacon or Persistence",
                 "tier":        "Easy",
                 "description": (
@@ -118,7 +148,7 @@ def tasks():
                 "possible_attack_types": ["c2_beacon", "persistence"],
             },
             {
-                "id":          "medium",
+                "id":          "incident_investigation",
                 "name":        "Medium — Registry Persistence + Outbound IP Exfil",
                 "tier":        "Medium",
                 "description": (
@@ -130,28 +160,29 @@ def tasks():
                 "ideal_steps":     9,
                 "required_tools":  ["analyze_process", "check_ip_reputation", "query_logs"],
                 "possible_verdicts": ["malicious", "benign"],
-                "possible_attack_types": ["persistence", "data_exfil", "c2_beacon", "ransomware", "lateral_movement"],
+                "possible_attack_types": ["persistence", "data_exfil", "c2_beacon", "ransomware", "lateral_movement", "dns_exfil"],
             },
             {
-                "id":          "hard",
+                "id":          "incident_response_planning",
                 "name":        "Hard — Multi-Host Lateral Movement / Ransomware / LOLBins",
                 "tier":        "Hard",
                 "description": (
                     "~200 Sysmon logs across 2–4 hosts. Attacker uses living-off-the-land "
-                    "binaries (wmic, mshta, regsvr32, certutil) or ransomware kill-chain "
-                    "(vssadmin, bcdedit, wbadmin). No obvious malware name. Must correlate "
+                    "binaries (wmic, mshta, regsvr32, certutil), ransomware kill-chain "
+                    "(vssadmin, bcdedit, wbadmin), or advanced methods like DNS exfiltration "
+                    "and credential dumping (lsass access). No obvious malware name. Must correlate "
                     "process trees across hosts, check IP/hash IOCs, trigger backup before verdict."
                 ),
                 "max_steps":       40,
                 "ideal_steps":     14,
                 "required_tools":  ["analyze_process", "query_logs", "check_ip_reputation", "trigger_backup"],
                 "possible_verdicts": ["malicious", "benign"],
-                "possible_attack_types": ["lateral_movement", "ransomware", "data_exfil", "c2_beacon", "persistence"],
+                "possible_attack_types": ["lateral_movement", "ransomware", "data_exfil", "c2_beacon", "persistence", "dns_exfil", "credential_dumping"],
             },
         ],
         "action_schema":    LogTriageAction.model_json_schema(),
         "verdict_values":   ["malicious", "benign", "escalate"],
-        "attack_types":     ["c2_beacon", "ransomware", "lateral_movement", "persistence", "data_exfil"],
+        "attack_types":     ["c2_beacon", "ransomware", "lateral_movement", "persistence", "data_exfil", "dns_exfil", "credential_dumping"],
         "tool_count":       7,
         "tools": {
             "query_logs": {
@@ -229,6 +260,85 @@ def main():
     import uvicorn
     port = int(os.environ.get("PORT", 7860))
     uvicorn.run("server.app:app", host="0.0.0.0", port=port)
+
+
+# ---------------------------------------------------------------------------
+# WebSocket endpoint /ws — OpenEnv standard persistent session interface
+# Each connection gets its own isolated SocLogTriageEnvironment instance.
+# This allows openenv validate and openenv-core EnvClient to connect.
+# ---------------------------------------------------------------------------
+
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket):
+    """OpenEnv WebSocket endpoint. Handles reset/step/state over a persistent connection."""
+    await ws.accept()
+    local_env: Optional[SocLogTriageEnvironment] = None
+    try:
+        while True:
+            data = await ws.receive_json()
+            msg_type = data.get("type", "")
+
+            if msg_type == "reset":
+                # Support tier_filter from kwargs or top-level
+                tier = (
+                    data.get("tier_filter")
+                    or data.get("kwargs", {}).get("tier_filter")
+                )
+                actual_filter = None if tier in (None, "all") else tier
+                local_env = SocLogTriageEnvironment(tier_filter=actual_filter)
+                obs = local_env.reset()
+                await ws.send_json({
+                    "type":        "reset",
+                    "observation": obs.model_dump(),
+                    "reward":      None,
+                    "done":        False,
+                    "info":        {},
+                })
+
+            elif msg_type == "step":
+                if local_env is None:
+                    await ws.send_json({"type": "error", "error": "No active episode. Send reset first."})
+                    continue
+                action_data = data.get("action", {})
+                try:
+                    action = LogTriageAction(**action_data)
+                    result = local_env.step(action)
+                    await ws.send_json({
+                        "type":        "step",
+                        "observation": result.observation.model_dump(),
+                        "reward":      result.reward,
+                        "done":        result.done,
+                        "info":        result.info,
+                    })
+                except Exception as exc:
+                    await ws.send_json({
+                        "type":   "error",
+                        "error":  str(exc),
+                        "reward": -0.05,
+                        "done":   False,
+                        "info":   {},
+                    })
+
+            elif msg_type == "state":
+                if local_env is None:
+                    await ws.send_json({"type": "error", "error": "No active episode."})
+                    continue
+                state_obj = local_env.state()
+                await ws.send_json({
+                    "type":  "state",
+                    "state": state_obj.model_dump(),
+                })
+
+            else:
+                await ws.send_json({
+                    "type":  "error",
+                    "error": f"Unknown message type: {msg_type!r}. Expected: reset | step | state",
+                })
+
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":

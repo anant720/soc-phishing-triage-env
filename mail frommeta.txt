@@ -1,0 +1,58 @@
+	
+Hi Anant,
+
+Submission #3 for your solo entry did not pass Phase 2 deep validation for the Meta PyTorch Hackathon x Scaler School of Technology, Round 1. Please fix the issue below and resubmit before the deadline.
+
+The check that failed
+
+❌ No structured output found in stdout
+
+Why it failed
+
+Your inference.py ran without errors but did not print the required [START]/[STEP]/[END] structured output blocks. We could not parse any results.
+
+Validator log
+
+No [START]/[STEP]/[END] in stdout
+
+How to fix it
+
+Print blocks to stdout (not stderr), e.g. [START] task=NAME, [STEP] step=1 reward=0.5, [END] task=NAME score=0.95 steps=1.
+Make sure you flush stdout (use print(..., flush=True)).
+Don't redirect stdout to a file inside inference.py.
+Why we stopped here: Phase 2 is fail-fast — checks depend on each other, so one failure stops the pipeline. Fixing this should let your next submission progress further.
+
+Your submission
+
+GitHub: https://github.com/anant720/soc-phishing-triage-env
+
+HF Space: https://huggingface.co/spaces/anant72/soc-phishing-triage-env
+
+Submitted at: 29 March 2026, 10:43 AM IST
+
+Deadline
+
+
+Round 1 closes 8 April 2026, 11:59 PM IST. You can resubmit unlimited times; only your latest submission is evaluated.
+
+
+Phase 2 Failed
+No structured output found in stdout
+Phase 2 is fail-fast. The first failing check halts the pipeline — fix this issue, then push your next update from the submission flow.
+
+Why it failed
+
+Your inference.py ran without errors but did not print the required [START]/[STEP]/[END] structured output blocks. We could not parse any results.
+
+Validator log
+
+Internal
+No [START]/[STEP]/[END] in stdout
+How to fix
+
+1.
+Print blocks to stdout (not stderr), e.g. [START] task=NAME, [STEP] step=1 reward=0.5, [END] task=NAME score=0.95 steps=1.
+2.
+Make sure you flush stdout (use print(..., flush=True)).
+3.
+Don't redirect stdout to a file inside inference.py.

@@ -43,8 +43,14 @@ This environment simulates the **real Tier-1 triage workflow**:
 5. Score is based on correctness + attack classification + backup + investigation depth + efficiency
 
 The domain is real: security operations centers process millions of alerts daily with severe
-under-staffing. Training agents to perform Tier-1 triage is commercially valuable and
-immediately deployable.
+under-staffing. According to industry reports, there is a massive global shortage of trained
+cybersecurity professionals. Training autonomous agents to perform Tier-1 triage is commercially
+valuable, addresses this critical analyst shortage, and is immediately deployable.
+
+### 🌉 Bridging the CybORG Gap: Active Defense
+Unlike static text-classification benchmarks, this environment attempts to close the gap with academic RL environments like **CybORG** and **CyberBattleSim**.
+* **Attacker Clock Simulation**: The environment streams virtual time based on `step_count`. If an agent investigates a ransomware event for > 12 steps without containing it, the attacker finishes encryption and the episode triggers a massive `CRITICAL FAILURE` penalty.
+* **Active Defense Action Space**: The agent is not just a reader—it is an autonomous SOAR engine that can `isolate_host`, `block_ip`, and `kill_process` to lock down threats in real-time before classifying them.
 
 ---
 
@@ -98,26 +104,27 @@ Log fields: `timestamp`, `host_id`, `event_type`, `process`, `commandline`,
 
 ## 🎯 Three Difficulty Tiers
 
-### 🟢 Easy — Obvious C2 Beacon or Persistence
-**~50 logs · 1 host · max_steps=20 · ideal_steps=6**
+### 🟢 Task: Alert Triage (Easy)
+**ID: `alert_triage` · ~50 logs · 1 host · max_steps=20**
 
 PowerShell with `-EncodedCommand` beaconing to a C2 domain, or a registry `Run` key written
 by a suspicious process. Signal is detectable from `query_logs` alone.
 
-### 🟡 Medium — Registry Persistence + IP Exfil
-**~100 logs · 1–2 hosts · max_steps=28 · ideal_steps=9**
+### 🟡 Task: Incident Investigation (Medium)
+**ID: `incident_investigation` · ~100 logs · 1–2 hosts · max_steps=28**
 
 Attacker wrote to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, exfiltrated via
 `curl`/`rclone`. Agent must correlate the process tree with IP reputation. Requires 2+ tool
 groups for full credit.
 
-### 🔴 Hard — Multi-Host Lateral Movement / Ransomware / LOLBins
-**~200 logs · 2–4 hosts · max_steps=40 · ideal_steps=14**
+### 🔴 Task: Incident Response Planning (Hard)
+**ID: `incident_response_planning` · ~200 logs · 2–4 hosts · max_steps=40**
 
-Attacker uses living-off-the-land binaries (`wmic`, `mshta`, `regsvr32`, `certutil`) or
-ransomware kill-chain (`vssadmin delete shadows`, `bcdedit /set recoveryenabled No`,
-`wbadmin delete catalog`). No obvious malware name. Agent must correlate process trees across
-hosts, check IP/hash IOCs, trigger a backup _before_ submitting verdict.
+Attacker uses living-off-the-land binaries (`wmic`, `mshta`, `regsvr32`, `certutil`),
+ransomware kill-chain (`vssadmin delete shadows`, `bcdedit /set recoveryenabled No`),
+or advanced methods like **credential dumping** (lsass access) and **DNS exfiltration**.
+No obvious malware name. Agent must correlate process trees across hosts, check IP/hash IOCs,
+and trigger a backup _before_ submitting verdict.
 
 ---
 
@@ -131,6 +138,9 @@ hosts, check IP/hash IOCs, trigger a backup _before_ submitting verdict.
 | `check_file_hash` | `hash: str` | IOC match, malware family, severity |
 | `get_host_summary` | `host: str` | All processes, IPs, domains on a host |
 | `trigger_backup` | `host: str` | Emergency snapshot (required for malicious verdict) |
+| `isolate_host` | `host: str` | Contain host off network |
+| `block_ip` | `ip: str` | Block malicious IP at firewall |
+| `kill_process` | `host: str, process_name: str` | Force quit malicious process |
 | `submit_verdict` | `verdict, attack_type, affected_hosts` | Ends episode |
 
 All actions encoded as JSON: `{"command": "<tool>", "params": {...}}`
@@ -143,6 +153,7 @@ All actions encoded as JSON: `{"command": "<tool>", "params": {...}}`
 {
   "incident_id":             "INC-A1B2C3D4",
   "alert_summary":           "Suspicious PowerShell encoded beacon on DESKTOP-X9Y8Z7",
+  "threat_context":          "Known APT proxy IP observed in recent campaign",
   "primary_host":            "DESKTOP-X9Y8Z7",
   "host_count":              1,
   "log_count":               52,
@@ -187,12 +198,14 @@ Component-based — each contributes proportionally, total = 1.0 for a perfect e
 | Attack type correct | 0.20 | — |
 | Backup on correct host | 0.15 | — |
 | No false backup | — | 0.25 |
+| Active Defense Containment | 0.15 | — |
 | Step efficiency | 0.10 | 0.10 |
 
 Penalties (pre-clamp, can take score negative, clamped to [0, 1]):
 
 | Penalty | Amount |
 |---------|:------:|
+| Attacker Clock Expired | −0.75 |
 | Wrong verdict | −0.25 |
 | Zero investigation (no tools) | −0.20 |
 | Rush verdict (fast + no tools) | −0.10 |
@@ -230,22 +243,25 @@ docker run -p 7860:7860 -e GRADIO_DEMO=1 soc-env
 
 ### Environment Variables
 
+> As required by the hackathon spec, these three variables must be set before running `inference.py`:
+
 | Variable | Required | Description |
 |----------|:--------:|-------------|
-| `OPENAI_API_KEY` | ✅ | API key (OpenAI, Groq, Together, or any compatible) |
-| `API_BASE_URL` | ○ | API endpoint (default: OpenAI; Groq: `https://api.groq.com/openai/v1`) |
-| `MODEL_NAME` | ○ | Model name (default: `gpt-4o-mini`) |
-| `HF_TOKEN` | ○ | Alternative API key (fallback if OPENAI_API_KEY not set) |
+| `HF_TOKEN` | ✅ | **Primary** API key — Hugging Face token or any compatible key |
+| `API_BASE_URL` | ✅ | API endpoint (e.g. `https://api-inference.huggingface.co/v1`) |
+| `MODEL_NAME` | ✅ | Model identifier (e.g. `meta-llama/Llama-3.1-8B-Instruct`) |
+| `OPENAI_API_KEY` | ○ | Fallback API key if `HF_TOKEN` not set |
 | `SOC_SERVER_URL` | ○ | Environment server URL (default: `http://localhost:7860`) |
 
 ### Run Baseline Agent
 
 ```bash
-export OPENAI_API_KEY=sk-...          # or Groq key
-export API_BASE_URL=https://api.groq.com/openai/v1   # optional
-export MODEL_NAME=llama-3.1-8b-instant               # optional
+export HF_TOKEN=hf_...                                     # primary API key
+export API_BASE_URL=https://api-inference.huggingface.co/v1
+export MODEL_NAME=meta-llama/Llama-3.1-8B-Instruct
+export SOC_SERVER_URL=http://localhost:7860                 # or HF Space URL
 
-python inference.py --server-url http://localhost:7860
+python inference.py
 ```
 
 ### Run In-Context RL Training Loop

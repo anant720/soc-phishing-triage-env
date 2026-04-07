@@ -1,0 +1,2556 @@
+Module 1: Why OpenEnv? From Cartpole to Production RL
+The RL Loop in 60 Seconds
+Reinforcement Learning is a loop:
+
+while not done:
+    observation = environment.observe()
+    action = policy.choose(observation)
+    reward = environment.step(action)
+    policy.learn(reward)
+Observe → Act → Reward → Repeat. That's it.
+
+The agent interacts with an environment, gets feedback, and improves. Every RL system — from game-playing bots to LLM fine-tuning with GRPO — follows this pattern.
+
+Why Gym/Gymnasium Falls Short for LLM Training
+OpenAI Gym (now Gymnasium) is the standard for RL research. It works great for Cartpole. But when you try to use it for production LLM training, problems appear:
+
+Challenge	Gymnasium	What you actually need
+Type Safety	obs[0][3] — what is this?	obs.info_state — IDE knows
+Isolation	Same process (can crash training)	Docker containers (fully isolated)
+Deployment	"Works on my machine"	Same container everywhere
+Scaling	Hard to distribute	Deploy to Kubernetes
+Language	Python only	Any language via HTTP
+Debugging	Cryptic numpy errors	Clear type errors
+The core issue: Gymnasium assumes your environment runs in the same process as your training code. That's fine for research. It's a disaster for production.
+
+The OpenEnv Philosophy
+RL environments should be microservices.
+
+You don't run your database in the same process as your web server. Same principle applies to RL environments:
+
+Isolated — Run in containers. Security + stability.
+Standard — HTTP/WebSocket API. Works from any language.
+Versioned — Docker images. Reproducible everywhere.
+Scalable — Deploy to cloud with one command.
+Type-safe — Catch bugs before they happen.
+Architecture
+┌────────────────────────────────────────────────────────────┐
+│  YOUR TRAINING CODE                                        │
+│                                                            │
+│  env = EchoEnv(base_url="https://...")                    │
+│  result = env.reset()           ← Type-safe!              │
+│  result = env.step(action)      ← Type-safe!              │
+│                                                            │
+└─────────────────┬──────────────────────────────────────────┘
+                  │
+                  │  WebSocket / HTTP  (Language-Agnostic)
+                  │
+┌─────────────────▼──────────────────────────────────────────┐
+│  DOCKER CONTAINER (HF Space, local, cloud)                 │
+│                                                            │
+│  ┌──────────────────────────────────────────────┐         │
+│  │  FastAPI Server                              │         │
+│  │  └─ Environment (reset, step, state)         │         │
+│  │     └─ Your Game/Simulation Logic            │         │
+│  └──────────────────────────────────────────────┘         │
+│                                                            │
+│  Isolated • Reproducible • Secure                          │
+└────────────────────────────────────────────────────────────┘
+The client uses the /ws WebSocket endpoint by default. You never see the HTTP details — just clean Python methods:
+
+env.reset()    # Under the hood: WebSocket message
+env.step(...)  # Under the hood: WebSocket message
+env.state()    # Under the hood: WebSocket message
+The 3-Method Interface
+Every OpenEnv environment exposes exactly three methods:
+
+Method	What it does	Returns
+reset()	Start a new episode	StepResult (observation, reward, done)
+step(action)	Take an action	StepResult (observation, reward, done)
+state()	Get episode metadata	State (episode_id, step_count, etc.)
+This is the same whether you're playing Catch, Wordle, Tic-Tac-Toe, or a custom environment you built yourself.
+
+The 3-Component Pattern
+Every OpenEnv environment has three components:
+
+my_env/
+├── models.py              ← Type-safe contracts (Action, Observation, State)
+├── client.py              ← What you import in training code
+└── server/
+    ├── environment.py     ← Game/simulation logic
+    ├── app.py             ← FastAPI server
+    └── Dockerfile         ← Container definition
+Server side (runs in Docker):
+
+class Environment(ABC):
+    def reset(self) -> Observation: ...
+    def step(self, action: Action) -> Observation: ...
+    @property
+    def state(self) -> State: ...
+Client side (your training code):
+
+class EnvClient(ABC):
+    async def reset(self, **kwargs) -> StepResult: ...
+    async def step(self, action) -> StepResult: ...
+    async def state(self) -> State: ...
+    def sync(self) -> SyncEnvClient: ...  # Sync wrapper for notebooks/scripts
+Same interface on both sides. Communication via WebSocket. You focus on RL.
+
+For simple MCP-based environments (like the Echo environment), the interface is tool-based instead: env.list_tools() and env.call_tool(name, **kwargs).
+
+What's Next
+In the notebook, you'll connect to three real hosted environments — Echo, OpenSpiel Catch, and TextArena Wordle — and interact with each using the same pattern.
+
+Key takeaway: Every OpenEnv environment has the same 3-method interface. Once you know one, you know them all.
+
+Module 1: Why OpenEnv? — Your First Environments
+In this notebook you'll connect to three real hosted OpenEnv environments and interact with each using the same 3-method interface: reset(), step(), state().
+
+Time: ~15 min · Difficulty: Beginner · GPU: Not required
+
+
+!pip install -q openenv-core fastmcp
+!git clone --depth=1 -q https://github.com/meta-pytorch/OpenEnv.git 2>/dev/null || true
+
+import sys, os
+repo = os.path.abspath('OpenEnv')
+for p in [repo, os.path.join(repo, 'src')]:
+    if p not in sys.path:
+        sys.path.insert(0, p)
+print("Setup complete!")
+     
+1. The Echo Environment
+The simplest possible OpenEnv environment — it echoes back whatever you send. Perfect for learning the interface.
+
+Hosted at: https://openenv-echo-env.hf.space
+
+
+from envs.echo_env import EchoEnv
+
+# EchoEnv extends MCPToolClient — it exposes tools, not raw reset/step actions.
+# MCP methods (list_tools, call_tool) are async; .sync() wraps them automatically
+# via SyncEnvClient.__getattr__, so the same .sync() pattern works here.
+with EchoEnv(base_url='https://openenv-echo-env.hf.space').sync() as env:
+    # reset() starts a new episode
+    result = env.reset()
+    print('After reset:')
+    print(f'  Observation: {result.observation}')
+    print(f'  Done: {result.done}')
+    print()
+
+    # Discover available tools
+    tools = env.list_tools()
+    print('Available tools:')
+    for tool in tools:
+        print(f'  - {tool.name}: {tool.description}')
+    print()
+
+    # call_tool() sends a message and returns the result
+    response = env.call_tool('echo_message', message='Hello, OpenEnv!')
+    print(f'echo_message("Hello, OpenEnv!") -> {response}')
+
+    response = env.call_tool('echo_with_length', message='OpenEnv')
+    print(f'echo_with_length("OpenEnv") -> {response}')
+
+    # state() returns episode metadata
+    state = env.state()
+    print(f'\nState: step_count={state.step_count}')
+     
+Three methods. That's the entire API. Every OpenEnv environment works exactly like this.
+
+2. OpenSpiel Catch
+Now let's connect to a real game. Catch is a simple single-player game from DeepMind's OpenSpiel:
+
+A ball falls from the top of a 10×5 grid
+You move a paddle left/right to catch it
+Actions: 0 = left, 1 = stay, 2 = right
+Reward: +1 if caught, 0 if missed
+Same 3 methods, completely different game.
+
+
+from envs.openspiel_env import OpenSpielEnv
+from envs.openspiel_env.models import OpenSpielAction
+
+OPENSPIEL_URL = 'https://openenv-openspiel-catch.hf.space'
+
+with OpenSpielEnv(base_url=OPENSPIEL_URL).sync() as env:
+    result = env.reset()
+    print('Game: Catch')
+    print(f'Legal actions: {result.observation.legal_actions}')
+    print(f'Info state length: {len(result.observation.info_state)}')
+    print()
+
+    # Play a few steps with a random policy
+    import random
+    step = 0
+    while not result.done:
+        action_id = random.choice(result.observation.legal_actions)
+        action_name = {0: 'LEFT', 1: 'STAY', 2: 'RIGHT'}[action_id]
+        result = env.step(OpenSpielAction(
+            action_id=action_id,
+            game_name='catch'
+        ))
+        step += 1
+        print(f'Step {step}: {action_name} -> reward={result.reward}, done={result.done}')
+
+    print(f'\nFinal reward: {result.reward}')
+    state = env.state()
+    print(f'State: step_count={state.step_count}')
+     
+Same pattern: reset() → step() → check done. The observation type is different (OpenSpielObservation vs EchoObservation), but the interface is identical.
+
+3. TextArena Wordle
+TextArena is a text-based game environment. Wordle gives you 6 attempts to guess a 5-letter word, with color-coded feedback after each guess.
+
+Hosted at: https://burtenshaw-textarena.hf.space
+
+
+from envs.textarena_env import TextArenaEnv
+from envs.textarena_env.models import TextArenaAction
+
+TEXTARENA_URL = 'https://burtenshaw-textarena.hf.space'
+
+with TextArenaEnv(base_url=TEXTARENA_URL).sync() as env:
+    result = env.reset()
+    print('Wordle prompt:')
+    print(result.observation.prompt)
+    print()
+
+    # Make a few guesses
+    guesses = ['crane', 'slate', 'blind']
+    for guess in guesses:
+        if result.done:
+            break
+        result = env.step(TextArenaAction(message=f'[{guess}]'))
+        print(f'Guess: {guess}')
+        for msg in result.observation.messages:
+            print(f'  [{msg.category}] {msg.content}')
+        print(f'  Reward: {result.reward}, Done: {result.done}')
+        print()
+     
+4. Async vs Sync
+OpenEnv clients are async by default. For notebooks and simple scripts, use the .sync() wrapper:
+
+# Sync (notebooks, simple scripts)
+with EchoEnv(base_url=url).sync() as env:
+    result = env.reset()
+
+# Async (production, training loops)
+async with EchoEnv(base_url=url) as env:
+    result = await env.reset()
+For this course, we'll use .sync() everywhere for simplicity.
+
+Summary
+You connected to three completely different environments — Echo, Catch, Wordle — using the same interface:
+
+Method	What it does
+reset()	Start a new episode
+step(action)	Take an action, get observation + reward
+state()	Get episode metadata
+The action and observation types change per environment, but the pattern never does.
+
+Next: Module 2 — Using existing environments to build and compare policies.
+
+Module 2: Using Existing Environments
+The Environment Hub
+OpenEnv environments live on Hugging Face Spaces. The Environment Hub collection has ready-to-use environments you can connect to immediately.
+
+Every Space gives you three things:
+
+Component	What it provides	How to access
+Server	Running environment endpoint	https://<username>-<space-name>.hf.space
+Repository	Installable Python package	pip install git+https://huggingface.co/spaces/<space>
+Registry	Docker container image	docker pull registry.hf.space/<space>:latest
+You don't build environments to use them. Install the client, point it at a server, and go.
+
+Type-Safe Models
+Every OpenEnv environment defines typed models for actions, observations, and state. These aren't just documentation — they're real Python dataclasses that your IDE can autocomplete and your type checker can validate.
+
+For OpenSpiel environments (Pydantic models — done and reward are inherited from Observation):
+
+from openenv.core.env_server import Action, Observation, State
+from pydantic import Field
+from typing import Any, Dict, List, Optional
+
+class OpenSpielAction(Action):
+    action_id: int                              # Which action to take
+    game_name: str = "catch"                   # Which game
+    game_params: Dict[str, Any] = Field(default_factory=dict)  # Game config
+
+class OpenSpielObservation(Observation):
+    # done: bool and reward: Optional[float] are inherited from Observation
+    info_state: List[float]      # Game state as a vector
+    legal_actions: List[int]     # Valid actions this step
+    game_phase: str = "playing"  # Current phase
+    current_player_id: int = 0   # Whose turn
+    opponent_last_action: Optional[int] = None
+No more guessing what obs[0][3] means.
+
+OpenSpiel Integration
+OpenEnv wraps 6 games from DeepMind's OpenSpiel library:
+
+Single-Player	Multi-Player
+Catch — catch falling ball	Tic-Tac-Toe — classic 3×3
+Cliff Walking — navigate grid	Kuhn Poker — imperfect info
+2048 — tile puzzle	
+Blackjack — card game	
+All six use the same OpenSpielEnv client and the same OpenSpielAction/OpenSpielObservation types. The only difference is the game_name parameter.
+
+Writing Policies
+A policy is just a function that takes an observation and returns an action. Here are four approaches for Catch:
+
+Random — baseline, ~20% success:
+
+def random_policy(obs):
+    return random.choice(obs.legal_actions)
+Always Stay — terrible, ~20% success:
+
+def stay_policy(obs):
+    return 1  # STAY
+Smart Heuristic — optimal, 100% success:
+
+def smart_policy(obs):
+    ball_col = find_ball(obs.info_state)
+    paddle_col = find_paddle(obs.info_state)
+    if paddle_col < ball_col: return 2  # RIGHT
+    if paddle_col > ball_col: return 0  # LEFT
+    return 1  # STAY
+Epsilon-Greedy — learns over time, ~85% success:
+
+def learning_policy(obs, step):
+    epsilon = max(0.1, 1.0 - step / 100)
+    if random.random() < epsilon:
+        return random.choice(obs.legal_actions)
+    return smart_policy(obs)
+The key insight: all four policies work with the same OpenSpielObservation type. Swap the game from Catch to Tic-Tac-Toe and the observation format stays the same — only the game logic changes.
+
+Switching Games
+Because all OpenSpiel games share the same client interface, switching games is trivial:
+
+# Catch
+with OpenSpielEnv(base_url="https://openenv-openspiel-catch.hf.space").sync() as env:
+    result = env.reset()
+
+# Tic-Tac-Toe — same client, different URL
+with OpenSpielEnv(base_url="https://openenv-openspiel-tictactoe.hf.space").sync() as env:
+    result = env.reset()
+Your policy code doesn't change. The observation has the same fields. You just need a new strategy for the new game.
+
+What's Next
+In the notebook, you'll build and compare 4 policies on Catch, run a competition, then switch to another game with the same client code.
+
+Key takeaway: You don't build environments to use them. Same client interface across all games.
+
+Module 2: Policy Competition on OpenSpiel
+Build 4 policies, compete them on Catch, then switch to another game with the same code.
+
+Time: ~20 min · Difficulty: Beginner · GPU: Not required
+
+
+!pip install -q openenv-core
+!git clone --depth=1 -q https://github.com/meta-pytorch/OpenEnv.git 2>/dev/null || true
+
+import sys, os
+repo = os.path.abspath('OpenEnv')
+for p in [repo, os.path.join(repo, 'src')]:
+    if p not in sys.path:
+        sys.path.insert(0, p)
+print("Setup complete!")
+     
+1. Connect to Catch
+Catch: a ball falls from the top of a 10×5 grid. Move your paddle to catch it.
+
+Actions: 0 = LEFT, 1 = STAY, 2 = RIGHT
+Reward: +1 if caught, 0 if missed
+
+from envs.openspiel_env import OpenSpielEnv
+from envs.openspiel_env.models import OpenSpielAction, OpenSpielObservation
+import random
+
+CATCH_URL = 'https://openenv-openspiel-catch.hf.space'
+
+# Quick sanity check
+with OpenSpielEnv(base_url=CATCH_URL).sync() as env:
+    result = env.reset()
+    print(f'Legal actions: {result.observation.legal_actions}')
+    print(f'Info state shape: {len(result.observation.info_state)} values')
+    print(f'Game phase: {result.observation.game_phase}')
+     
+2. Define Four Policies
+Each policy takes an OpenSpielObservation and returns an action ID.
+
+
+class RandomPolicy:
+    """Pure random — baseline."""
+    name = "Random"
+
+    def select_action(self, obs: OpenSpielObservation) -> int:
+        return random.choice(obs.legal_actions)
+
+
+class AlwaysStayPolicy:
+    """Never moves — hopes ball lands on paddle."""
+    name = "Always Stay"
+
+    def select_action(self, obs: OpenSpielObservation) -> int:
+        return 1  # STAY
+
+
+class SmartPolicy:
+    """Moves paddle toward ball — optimal for Catch."""
+    name = "Smart Heuristic"
+
+    def select_action(self, obs: OpenSpielObservation) -> int:
+        info_state = obs.info_state
+        grid_width = 5
+
+        # Find ball column (first 1.0 in the flattened grid)
+        ball_col = None
+        for idx, val in enumerate(info_state):
+            if abs(val - 1.0) < 0.01:
+                ball_col = idx % grid_width
+                break
+
+        # Paddle is in the last row
+        last_row = info_state[-grid_width:]
+        paddle_col = last_row.index(1.0)
+
+        if ball_col is not None:
+            if paddle_col < ball_col:
+                return 2  # RIGHT
+            elif paddle_col > ball_col:
+                return 0  # LEFT
+        return 1  # STAY
+
+
+class LearningPolicy:
+    """Epsilon-greedy — starts random, learns to be smart."""
+    name = "Epsilon-Greedy"
+
+    def __init__(self):
+        self.steps = 0
+        self._smart = SmartPolicy()
+
+    def select_action(self, obs: OpenSpielObservation) -> int:
+        self.steps += 1
+        epsilon = max(0.1, 1.0 - self.steps / 100)
+        if random.random() < epsilon:
+            return random.choice(obs.legal_actions)
+        return self._smart.select_action(obs)
+
+
+print("Policies defined: Random, Always Stay, Smart Heuristic, Epsilon-Greedy")
+     
+3. Run a Single Episode
+Helper to play one full game and return whether the ball was caught.
+
+
+# Import here so run_episode is self-contained even if cell[3] is skipped
+from envs.openspiel_env.models import OpenSpielAction
+
+def run_episode(env, policy, verbose=False):
+    """Play one episode. Returns 1 if caught, 0 if missed."""
+    result = env.reset()
+    step = 0
+
+    while not result.done:
+        action_id = policy.select_action(result.observation)
+        if verbose:
+            name = {0: 'LEFT', 1: 'STAY', 2: 'RIGHT'}.get(action_id, str(action_id))
+            print(f'  Step {step}: {name}')
+        result = env.step(OpenSpielAction(action_id=action_id, game_name='catch'))
+        step += 1
+
+    caught = 1 if result.reward and result.reward > 0 else 0
+    if verbose:
+        status = 'Caught!' if caught else 'Missed'
+        print(f'  Result: {status} (reward={result.reward})')
+    return caught
+
+
+# Demo: one verbose episode with SmartPolicy
+with OpenSpielEnv(base_url=CATCH_URL).sync() as env:
+    print('Smart policy — single episode:')
+    run_episode(env, SmartPolicy(), verbose=True)
+     
+4. Policy Competition
+Run 50 episodes per policy and compare success rates.
+
+
+NUM_EPISODES = 50
+
+policies = [
+    RandomPolicy(),
+    AlwaysStayPolicy(),
+    SmartPolicy(),
+    LearningPolicy(),
+]
+
+results = {}
+
+with OpenSpielEnv(base_url=CATCH_URL).sync() as env:
+    for policy in policies:
+        wins = sum(run_episode(env, policy) for _ in range(NUM_EPISODES))
+        rate = wins / NUM_EPISODES * 100
+        results[policy.name] = rate
+        print(f"{policy.name:20s} — {rate:5.1f}% ({wins}/{NUM_EPISODES})")
+
+print("\n--- Results ---")
+for name, rate in sorted(results.items(), key=lambda x: -x[1]):
+    bar = "█" * int(rate / 2)
+    print(f"{name:20s} [{bar:<50}] {rate:.1f}%")
+     
+Expected results:
+
+Random: ~20% (pure luck)
+Always Stay: ~20% (terrible strategy)
+Smart Heuristic: ~100% (optimal)
+Epsilon-Greedy: ~80-90% (improves over episodes)
+5. Switch Games
+The same OpenSpielEnv client works for all 6 OpenSpiel games. Let's try Tic-Tac-Toe — the observation format is identical, only the game logic changes.
+
+
+TTT_URL = "https://openenv-openspiel-tictactoe.hf.space"
+
+with OpenSpielEnv(base_url=TTT_URL).sync() as env:
+    result = env.reset()
+    print(f"Game: Tic-Tac-Toe")
+    print(f"Legal actions: {result.observation.legal_actions}")
+    print(f"Info state: {result.observation.info_state}")
+    print(f"Current player: {result.observation.current_player_id}")
+    print()
+
+    # Play randomly until game ends
+    step = 0
+    while not result.done:
+        action_id = random.choice(result.observation.legal_actions)
+        result = env.step(OpenSpielAction(action_id=action_id, game_name="tic_tac_toe"))
+        step += 1
+        print(f"Step {step}: action={action_id}, reward={result.reward}, done={result.done}")
+
+    print(f"\nGame over! Final reward: {result.reward}")
+     
+Same client class. Same observation type. Different game. That's the OpenEnv promise.
+
+Summary
+Built 4 policies with increasing sophistication
+Ran a 50-episode competition on Catch
+Switched to Tic-Tac-Toe with zero code changes to the client
+All policies work with OpenSpielObservation — you read info_state, legal_actions, and done. The game logic is on the server. Your code is on the client.
+
+Next: Module 3 — Deploying environments to HF Spaces.
+
+Module 3: Deploying Environments
+Three Things a Space Gives You
+Every HF Space running an OpenEnv environment provides three access methods:
+
+Component	What it provides	How to access
+Server	Running environment endpoint	https://<username>-<space-name>.hf.space
+Repository	Pip-installable Python package	pip install git+https://huggingface.co/spaces/<space>
+Registry	Docker container image	docker pull registry.hf.space/<space>:latest
+One deployment. Three ways to use it.
+
+Local Development with Uvicorn
+The fastest iteration loop: clone a Space and run it locally.
+
+# Clone from HF Space
+git clone https://huggingface.co/spaces/openenv/echo-env
+cd echo-env
+
+# Install and run
+uv sync
+uv run server
+Or with uvicorn directly:
+
+uvicorn echo_env.server.app:app --host 0.0.0.0 --port 8000 --reload
+The --reload flag restarts the server when you change code. Essential for development.
+
+Test it:
+
+curl http://localhost:8000/health
+# {"status": "healthy"}
+Connect from Python:
+
+with EchoEnv(base_url="http://localhost:8000").sync() as env:
+    result = env.reset()
+Docker Deployment
+Docker gives you isolation and reproducibility.
+
+Pull from a Space's registry:
+docker pull registry.hf.space/openenv-echo-env:latest
+docker run -d -p 8000:8000 registry.hf.space/openenv-echo-env:latest
+Build from source:
+git clone https://huggingface.co/spaces/openenv/echo-env
+cd echo-env
+docker build -t my-echo-env:latest -f server/Dockerfile .
+docker run -d -p 8000:8000 my-echo-env:latest
+With environment variables:
+docker run -d -p 8000:8000 \
+    -e WORKERS=4 \
+    -e MAX_CONCURRENT_ENVS=100 \
+    my-echo-env:latest
+Deploying to HF Spaces
+Using openenv push
+The fastest path from local code to a running endpoint:
+
+cd my_env
+openenv push --repo-id username/my-env
+Your environment is now live:
+
+API endpoint: https://username-my-env.hf.space
+Web UI: https://username-my-env.hf.space/web
+API docs: https://username-my-env.hf.space/docs
+Health check: https://username-my-env.hf.space/health
+The openenv.yaml Manifest
+Controls Space settings:
+
+name: my_env
+version: "1.0.0"
+description: My custom environment
+Environment Variables
+Configure via Space Settings → Variables:
+
+Variable	Default	Description
+WORKERS	4	Uvicorn worker processes
+PORT	8000	Server port
+HOST	0.0.0.0	Bind address
+MAX_CONCURRENT_ENVS	100	Max WebSocket sessions
+Hardware Options
+Tier	vCPU	RAM	Cost
+CPU Basic (Free)	2	16GB	Free
+CPU Upgrade	8	32GB	$0.03/hr
+Free tier handles ~128 concurrent sessions — enough for development and demos.
+
+The Full Workflow
+1. openenv init my_env       # Scaffold
+2. Edit server/environment.py # Implement logic
+3. uv run server              # Test locally
+4. openenv push               # Deploy to HF Spaces
+5. pip install git+https://huggingface.co/spaces/username/my-env  # Install client
+Choosing Your Access Method
+Method	Use when	Pros	Cons
+Remote Space	Quick testing, low volume	Zero setup	Network latency
+Local Docker	Development, high throughput	Full control, no network	Requires Docker
+Local Uvicorn	Fast iteration	Fastest reload	No isolation
+What's Next
+In the notebook, you'll clone the Echo environment, modify it, run it locally, and deploy your modified version to HF Spaces.
+
+Key takeaway: One Space gives you a running server, a pip-installable package, and a Docker image. openenv push gets you there in one command.
+
+Module 3: Clone, Modify, Deploy
+Clone the Echo environment from the OpenEnv repo, modify it, test locally, and deploy to HF Spaces.
+
+Time: ~25 min · Difficulty: Intermediate · GPU: Not required
+
+Note: Deployment to HF Spaces (Step 6) requires a Hugging Face account and token. All other steps run locally.
+
+
+!pip install -q openenv-core fastmcp fastapi uvicorn
+!git clone --depth=1 -q https://github.com/meta-pytorch/OpenEnv.git 2>/dev/null || true
+
+import sys, os
+repo = os.path.abspath('OpenEnv')
+for p in [repo, os.path.join(repo, 'src')]:
+    if p not in sys.path:
+        sys.path.insert(0, p)
+print("Setup complete!")
+     
+1. Verify the Hosted Echo Environment
+First, let's confirm the hosted Echo environment works.
+
+
+from envs.echo_env import EchoEnv
+
+ECHO_URL = 'https://openenv-echo-env.hf.space'
+
+with EchoEnv(base_url=ECHO_URL).sync() as env:
+    result = env.reset()
+    response = env.call_tool('echo_message', message='ping')
+    print(f'Sent: ping')
+    print(f'Received: {response}')
+    print('The standard Echo returns exactly what you send.')
+     
+2. Clone the Echo Environment
+Clone the Space repository to get the full source code.
+
+
+# Copy the echo_env from the cloned OpenEnv repo into a working directory
+import shutil, os
+
+src = os.path.join(os.path.abspath('OpenEnv'), 'envs', 'echo_env')
+dst = 'echo-env-modified'
+
+if os.path.exists(dst):
+    shutil.rmtree(dst)
+shutil.copytree(src, dst)
+
+# Ensure server/ is a proper Python package so uvicorn can import server.app
+# (relative imports inside app.py require a real package, not a namespace package)
+for pkg_dir in [dst, os.path.join(dst, 'server')]:
+    init_file = os.path.join(pkg_dir, '__init__.py')
+    if not os.path.exists(init_file):
+        open(init_file, 'w').close()
+
+print('Copied echo_env to echo-env-modified/')
+print('Created __init__.py files for proper package import')
+os.listdir(dst)
+     
+3. Explore the Structure
+Every OpenEnv environment follows the same layout.
+
+
+import glob
+files = sorted(glob.glob('echo-env-modified/**/*', recursive=True))
+for f in files:
+    if os.path.isfile(f):
+        print(f)
+     
+
+# Look at the MCP tool definitions in the echo environment
+env_file = 'echo-env-modified/server/echo_environment.py'
+with open(env_file) as f:
+    print(f.read())
+     
+4. Modify the Environment
+Let's make a "Reverse Echo" — instead of echoing back the message, it reverses it.
+
+We'll modify the step() method in environment.py.
+
+
+env_file = 'echo-env-modified/server/echo_environment.py'
+
+with open(env_file) as f:
+    content = f.read()
+
+print('Original echo_environment.py:')
+print(content)
+     
+
+# Modify: make echo_message reverse the input
+# The MCP tool currently returns `message`; we change it to `message[::-1]`
+
+modified = content.replace(
+    'return message',
+    'return message[::-1]',
+    1  # Replace only the first occurrence (in echo_message tool)
+)
+
+with open(env_file, 'w') as f:
+    f.write(modified)
+
+print('Modified echo_environment.py (echo_message now reverses the input):')
+# Show the relevant section
+for line in modified.split('\n'):
+    if 'echo_message' in line or 'return' in line or '@mcp' in line:
+        print(f'  {line}')
+     
+5. Test Locally
+Start the modified server and connect to it.
+
+In Colab, we'll start the server as a background process. Locally, you'd run uv run server in a separate terminal.
+
+
+import subprocess
+import time
+import sys
+import os
+
+# The server app imports from openenv (installed) and envs.echo_env (in OpenEnv repo).
+# We run from the echo-env-modified directory so its server/ is importable.
+env = os.environ.copy()
+env['PYTHONPATH'] = os.pathsep.join([
+    os.path.abspath('echo-env-modified'),
+    os.path.abspath('OpenEnv'),
+    os.path.abspath('OpenEnv/src'),
+] + env.get('PYTHONPATH', '').split(os.pathsep))
+
+server = subprocess.Popen(
+    [sys.executable, '-m', 'uvicorn', 'server.app:app',
+     '--host', '0.0.0.0', '--port', '8001'],
+    cwd='echo-env-modified',
+    env=env,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+
+# Give it time to start
+time.sleep(4)
+print(f'Server started (PID: {server.pid})')
+
+# Check it's healthy
+import urllib.request
+try:
+    with urllib.request.urlopen('http://localhost:8001/health', timeout=5) as r:
+        print(f'Health: {r.read().decode()}')
+except Exception as e:
+    print(f'Health check failed: {e}')
+    # Print server stderr for debugging
+    err = server.stderr.read1(1024).decode(errors='replace')
+    if err:
+        print(f'Server stderr: {err}')
+     
+
+# Test the modified environment
+# Since this is an MCP env, we use EchoEnv.call_tool()
+from envs.echo_env import EchoEnv
+
+with EchoEnv(base_url='http://localhost:8001').sync() as env:
+    result = env.reset()
+
+    test_messages = ['Hello', 'OpenEnv', 'Reverse this!']
+    for msg in test_messages:
+        response = env.call_tool('echo_message', message=msg)
+        print(f'Sent: {msg:20s} -> Received: {response}')
+     
+
+# Clean up the server
+server.terminate()
+server.wait()
+print("Server stopped.")
+     
+6. Deploy to HF Spaces
+Once your environment works locally, deploy it with openenv push.
+
+cd echo-env-modified
+openenv push --repo-id YOUR_USERNAME/reverse-echo-env
+Your environment is now live at:
+
+API: https://YOUR_USERNAME-reverse-echo-env.hf.space
+Web UI: https://YOUR_USERNAME-reverse-echo-env.hf.space/web
+Docs: https://YOUR_USERNAME-reverse-echo-env.hf.space/docs
+
+# Uncomment and run to deploy (requires HF token)
+# !cd echo-env-modified && openenv push --repo-id YOUR_USERNAME/reverse-echo-env
+     
+7. Connect to Your Deployed Environment
+After deployment, install the client and connect:
+
+
+# Uncomment after deploying
+# !pip install -q git+https://huggingface.co/spaces/YOUR_USERNAME/reverse-echo-env
+#
+# with EchoEnv(base_url="https://YOUR_USERNAME-reverse-echo-env.hf.space").sync() as env:
+#     result = env.reset()
+#     result = env.step(EchoAction(message="Deployed!"))
+#     print(f"Response from your Space: {result.observation}")
+     
+8. Docker Deployment (Alternative)
+You can also pull and run the Docker image locally:
+
+# Pull from HF registry (after deploying)
+docker pull registry.hf.space/YOUR_USERNAME-reverse-echo-env:latest
+docker run -d -p 8001:8000 registry.hf.space/YOUR_USERNAME-reverse-echo-env:latest
+
+# Or build from source
+cd echo-env-modified
+docker build -t reverse-echo:latest -f server/Dockerfile .
+docker run -d -p 8001:8000 reverse-echo:latest
+Connect the same way:
+
+with EchoEnv(base_url="http://localhost:8001").sync() as env:
+    result = env.reset()
+Summary
+What you did:
+
+Cloned an existing environment from HF Spaces
+Explored its structure (models, client, server)
+Modified the environment logic (echo → reverse echo)
+Tested locally with uvicorn
+Deployed to HF Spaces with openenv push
+The workflow is always: clone → modify → test → deploy.
+
+Next: Module 4 — Building an environment from scratch.
+
+Module 4: Building Your Own Environment
+The 3-Component Pattern
+Every OpenEnv environment has the same structure:
+
+my_env/
+├── models.py              ← Types: Action, Observation, State
+├── client.py              ← HTTP/WebSocket client (what users import)
+├── server/
+│   ├── environment.py     ← Game logic (reset, step, state)
+│   ├── app.py             ← FastAPI server
+│   └── Dockerfile         ← Container definition
+├── openenv.yaml           ← Manifest
+└── pyproject.toml         ← Package metadata
+You'll build all of these for a word-guessing game. ~100 lines of meaningful code.
+
+Step 1: Define Your Types (models.py)
+Start with the data contracts. What does an action look like? What does an observation contain?
+
+from typing import List, Optional
+from openenv.core.env_server import Action, Observation, State
+
+# Action, Observation, State are Pydantic BaseModel subclasses —
+# no @dataclass decorator needed; define fields directly as class attributes.
+
+class WordGameAction(Action):
+    guess: str  # The player's guessed letter
+
+class WordGameObservation(Observation):
+    # done: bool and reward: Optional[float] are already in Observation base
+    masked_word: str           # e.g., "h_ll_"
+    guessed_letters: List[str] # Letters tried so far
+    attempts_remaining: int
+    message: str               # Feedback message
+
+class WordGameState(State):
+    # episode_id: Optional[str] and step_count: int are already in State base
+    target_word: str = ""
+    max_attempts: int = 10
+These Pydantic models do three things:
+
+Document the API — anyone reading models.py knows the interface
+Enable IDE autocomplete — obs.masked_word instead of obs["masked_word"]
+Catch bugs at type-check time — misspell a field name and your linter tells you
+Step 2: Implement the Environment (server/environment.py)
+The environment implements reset(), step(), and state. This is where your game logic lives.
+
+import random
+import uuid
+from openenv.core.env_server import Environment
+from .models import WordGameAction, WordGameObservation, WordGameState
+
+WORDS = ["python", "neural", "tensor", "matrix", "vector",
+         "kernel", "lambda", "signal", "binary", "cipher"]
+
+class WordGameEnvironment(Environment):
+    SUPPORTS_CONCURRENT_SESSIONS = True  # Allow multiple simultaneous clients
+
+    MAX_ATTEMPTS = 10
+
+    def __init__(self):
+        self._state = WordGameState()
+        self._target = ""
+        self._guessed = set()
+        self._remaining = self.MAX_ATTEMPTS
+
+    def reset(self, seed=None, episode_id=None, **kwargs) -> WordGameObservation:
+        self._target = random.choice(WORDS)
+        self._guessed = set()
+        self._remaining = self.MAX_ATTEMPTS
+        self._state = WordGameState(
+            episode_id=episode_id or str(uuid.uuid4()),
+            step_count=0,
+            target_word=self._target,
+            max_attempts=self.MAX_ATTEMPTS,
+        )
+        return WordGameObservation(
+            done=False,
+            reward=None,
+            masked_word=self._mask(),
+            guessed_letters=[],
+            attempts_remaining=self._remaining,
+            message=f"Guess letters in a {len(self._target)}-letter word!",
+        )
+
+    def step(self, action: WordGameAction, timeout_s=None, **kwargs) -> WordGameObservation:
+        letter = action.guess.lower().strip()
+        self._state.step_count += 1
+        self._guessed.add(letter)
+
+        if letter in self._target:
+            message = f"'{letter}' is in the word!"
+        else:
+            self._remaining -= 1
+            message = f"'{letter}' is not in the word."
+
+        # Check win/lose
+        masked = self._mask()
+        won = "_" not in masked
+        lost = self._remaining <= 0
+        done = won or lost
+
+        if won:
+            reward = 1.0
+            message = f"You got it! The word was '{self._target}'."
+        elif lost:
+            reward = 0.0
+            message = f"Out of attempts. The word was '{self._target}'."
+        else:
+            reward = 0.0
+
+        return WordGameObservation(
+            done=done,
+            reward=reward,
+            masked_word=masked,
+            guessed_letters=sorted(self._guessed),
+            attempts_remaining=self._remaining,
+            message=message,
+        )
+
+    @property
+    def state(self) -> WordGameState:
+        return self._state
+
+    def _mask(self) -> str:
+        return "".join(c if c in self._guessed else "_" for c in self._target)
+Step 3: Create the Client (client.py)
+The client translates between your typed models and the WebSocket wire format. Three abstract methods to implement:
+
+from openenv.core.env_client import EnvClient
+from openenv.core.client_types import StepResult
+from .models import WordGameAction, WordGameObservation, WordGameState
+
+class WordGameEnv(EnvClient[WordGameAction, WordGameObservation, WordGameState]):
+    def _step_payload(self, action: WordGameAction) -> dict:
+        return {"guess": action.guess}
+
+    def _parse_result(self, payload: dict) -> StepResult:
+        obs_data = payload.get("observation", {})
+        return StepResult(
+            observation=WordGameObservation(
+                done=payload.get("done", False),
+                reward=payload.get("reward"),
+                masked_word=obs_data.get("masked_word", ""),
+                guessed_letters=obs_data.get("guessed_letters", []),
+                attempts_remaining=obs_data.get("attempts_remaining", 0),
+                message=obs_data.get("message", ""),
+            ),
+            reward=payload.get("reward"),
+            done=payload.get("done", False),
+        )
+
+    def _parse_state(self, payload: dict) -> WordGameState:
+        return WordGameState(
+            episode_id=payload.get("episode_id"),
+            step_count=payload.get("step_count", 0),
+            target_word=payload.get("target_word", ""),
+            max_attempts=payload.get("max_attempts", 6),
+        )
+That's it. The EnvClient base class handles all WebSocket communication.
+
+Step 4: Wire Up FastAPI (server/app.py)
+One line of meaningful code:
+
+from openenv.core.env_server import create_fastapi_app
+from environment import WordGameEnvironment
+
+app = create_fastapi_app(WordGameEnvironment)
+create_fastapi_app() creates all the endpoints: /ws, /reset, /step, /state, /health, /web, /docs.
+
+Step 5: Dockerize (server/Dockerfile)
+FROM python:3.11-slim
+
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+CMD ["uvicorn", "server.app:app", "--host", "0.0.0.0", "--port", "8000"]
+The Fast Path: openenv init
+Don't want to write all this by hand? Scaffold it:
+
+openenv init word_game
+cd word_game
+This creates the full directory structure with placeholder code. You just fill in:
+
+Your types in models.py
+Your game logic in server/environment.py
+Your client parsing in client.py
+Then test and deploy:
+
+uv run server                    # Test locally
+openenv push --repo-id user/word-game  # Deploy
+What's Next
+In the notebook, you'll scaffold a word game with openenv init, implement the game logic, test it locally, and deploy it.
+
+Key takeaway: The pattern is always the same — types, server logic, client, container. ~100 lines of meaningful code for a custom environment.
+
+Module 4: Build a Word Game Environment
+Build a letter-guessing (Hangman-style) environment from scratch using the OpenEnv pattern.
+
+Time: ~30 min · Difficulty: Intermediate · GPU: Not required
+
+
+!pip install -q openenv-core
+!git clone --depth=1 -q https://github.com/meta-pytorch/OpenEnv.git 2>/dev/null || true
+
+import sys, os
+repo = os.path.abspath('OpenEnv')
+for p in [repo, os.path.join(repo, 'src')]:
+    if p not in sys.path:
+        sys.path.insert(0, p)
+print("Setup complete!")
+     
+1. Define the Types
+Every OpenEnv environment starts with its data contracts: what actions can you take, what do you observe, what metadata exists?
+
+
+from dataclasses import dataclass, field
+from typing import List, Optional, Dict, Any
+
+# These would normally go in models.py
+
+@dataclass
+class WordGameAction:
+    """Player guesses a single letter."""
+    guess: str
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+@dataclass
+class WordGameObservation:
+    """What the player sees after each guess."""
+    done: bool
+    reward: Optional[float]
+    masked_word: str            # e.g., "p_th_n"
+    guessed_letters: List[str]  # All letters tried
+    attempts_remaining: int
+    message: str                # Feedback text
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+@dataclass
+class WordGameState:
+    """Episode metadata."""
+    episode_id: Optional[str] = None
+    step_count: int = 0
+    target_word: str = ""
+    max_attempts: int = 6
+
+print("Types defined: WordGameAction, WordGameObservation, WordGameState")
+     
+2. Implement the Environment
+The environment implements three methods: reset(), step(), and state. This is where the game logic lives.
+
+
+import random
+import uuid
+
+WORDS = [
+    "python", "neural", "tensor", "matrix", "vector",
+    "kernel", "lambda", "signal", "binary", "cipher",
+    "model", "layer", "epoch", "batch", "token",
+]
+
+class WordGameEnvironment:
+    """A letter-guessing game environment following the OpenEnv pattern."""
+
+    def __init__(self):
+        self._state = WordGameState()
+        self._target = ""
+        self._guessed = set()
+        self._remaining = 6
+
+    def reset(self) -> WordGameObservation:
+        """Start a new episode with a random word."""
+        self._target = random.choice(WORDS)
+        self._guessed = set()
+        self._remaining = 10
+        self._state = WordGameState(
+            episode_id=str(uuid.uuid4()),
+            step_count=0,
+            target_word=self._target,
+            max_attempts=10,
+        )
+        return WordGameObservation(
+            done=False,
+            reward=None,
+            masked_word=self._mask(),
+            guessed_letters=[],
+            attempts_remaining=self._remaining,
+            message=f"Guess letters in a {len(self._target)}-letter word!",
+        )
+
+    def step(self, action: WordGameAction) -> WordGameObservation:
+        """Process a letter guess."""
+        letter = action.guess.lower().strip()
+        self._state.step_count += 1
+
+        # Already guessed?
+        if letter in self._guessed:
+            return WordGameObservation(
+                done=False,
+                reward=0.0,
+                masked_word=self._mask(),
+                guessed_letters=sorted(self._guessed),
+                attempts_remaining=self._remaining,
+                message=f"Already guessed '{letter}'. Try another.",
+            )
+
+        self._guessed.add(letter)
+
+        if letter in self._target:
+            message = f"'{letter}' is in the word!"
+        else:
+            self._remaining -= 1
+            message = f"'{letter}' is not in the word."
+
+        # Check win/lose
+        masked = self._mask()
+        won = "_" not in masked
+        lost = self._remaining <= 0
+        done = won or lost
+
+        if won:
+            reward = 1.0
+            message = f"You got it! The word was '{self._target}'."
+        elif lost:
+            reward = 0.0
+            message = f"Out of attempts. The word was '{self._target}'."
+        else:
+            reward = 0.0
+
+        return WordGameObservation(
+            done=done,
+            reward=reward,
+            masked_word=masked,
+            guessed_letters=sorted(self._guessed),
+            attempts_remaining=self._remaining,
+            message=message,
+        )
+
+    @property
+    def state(self) -> WordGameState:
+        return self._state
+
+    def _mask(self) -> str:
+        """Show guessed letters, hide the rest."""
+        return "".join(c if c in self._guessed else "_" for c in self._target)
+
+print("WordGameEnvironment defined.")
+     
+3. Test the Environment Directly
+Before wiring up HTTP, test the pure game logic.
+
+
+env = WordGameEnvironment()
+obs = env.reset()
+print(f"Word: {obs.masked_word} ({len(obs.masked_word)} letters)")
+print(f"Message: {obs.message}")
+print(f"Attempts: {obs.attempts_remaining}")
+print()
+
+# Play with common letters
+for letter in ["e", "a", "t", "n", "o", "r", "s", "i", "l"]:
+    if obs.done:
+        break
+    obs = env.step(WordGameAction(guess=letter))
+    print(f"  Guess '{letter}': {obs.masked_word}  ({obs.message})")
+
+print(f"\nFinal: reward={obs.reward}, done={obs.done}")
+print(f"State: episode={env.state.episode_id[:8]}..., steps={env.state.step_count}")
+     
+4. Write Policies
+Let's write two policies and compare them.
+
+
+import string
+
+class RandomLetterPolicy:
+    """Guess random unused letters."""
+    name = "Random"
+
+    def select_action(self, obs: WordGameObservation) -> WordGameAction:
+        available = [c for c in string.ascii_lowercase if c not in obs.guessed_letters]
+        return WordGameAction(guess=random.choice(available))
+
+
+class FrequencyPolicy:
+    """Guess by English letter frequency."""
+    name = "Frequency"
+    FREQ_ORDER = "etaoinshrdlcumwfgypbvkjxqz"
+
+    def select_action(self, obs: WordGameObservation) -> WordGameAction:
+        for letter in self.FREQ_ORDER:
+            if letter not in obs.guessed_letters:
+                return WordGameAction(guess=letter)
+        return WordGameAction(guess="a")  # fallback
+
+
+def evaluate(env, policy, episodes=100):
+    wins = 0
+    total_steps = 0
+    for _ in range(episodes):
+        obs = env.reset()
+        while not obs.done:
+            action = policy.select_action(obs)
+            obs = env.step(action)
+        if obs.reward and obs.reward > 0:
+            wins += 1
+        total_steps += env.state.step_count
+    return wins / episodes, total_steps / episodes
+
+
+env = WordGameEnvironment()
+
+for policy in [RandomLetterPolicy(), FrequencyPolicy()]:
+    win_rate, avg_steps = evaluate(env, policy)
+    print(f"{policy.name:15s} — Win rate: {win_rate*100:.1f}%, Avg steps: {avg_steps:.1f}")
+     
+Frequency should significantly outperform random. With technical vocabulary and individual letter guessing, both win rates are modest — but Frequency is typically 5–10× better than Random. Increase max_attempts in WordGameEnvironment (e.g. to 15) to see higher absolute win rates.
+
+5. Wire Up FastAPI
+In a real deployment, you'd create server/app.py with:
+
+from openenv.core.env_server import create_fastapi_app
+from environment import WordGameEnvironment
+
+app = create_fastapi_app(WordGameEnvironment)
+That single call creates all endpoints: /ws, /reset, /step, /state, /health, /web, /docs.
+
+Let's simulate the server locally to demonstrate the full stack.
+
+
+# Write the environment files to disk for deployment
+import os
+
+os.makedirs('word_game/server', exist_ok=True)
+
+# models.py — uses Pydantic (Action, Observation, State are Pydantic BaseModel subclasses)
+models_code = '''
+from typing import List, Optional
+from openenv.core.env_server import Action, Observation, State
+
+
+class WordGameAction(Action):
+    """Player guesses a single letter."""
+    guess: str
+
+
+class WordGameObservation(Observation):
+    """What the player sees after each guess.
+
+    Note: done and reward are inherited from Observation.
+    """
+    masked_word: str            # e.g. "p_th_n"
+    guessed_letters: List[str]  # All letters tried
+    attempts_remaining: int
+    message: str                # Feedback text
+
+
+class WordGameState(State):
+    """Episode metadata.
+
+    Note: episode_id and step_count are inherited from State.
+    """
+    target_word: str = ""
+    max_attempts: int = 6
+'''
+
+with open('word_game/models.py', 'w') as f:
+    f.write(models_code)
+
+# client.py — uses EnvClient (WebSocket-based)
+client_code = '''
+from openenv.core.env_client import EnvClient
+from openenv.core.client_types import StepResult
+from .models import WordGameAction, WordGameObservation, WordGameState
+
+
+class WordGameEnv(EnvClient[WordGameAction, WordGameObservation, WordGameState]):
+    def _step_payload(self, action: WordGameAction) -> dict:
+        return {"guess": action.guess}
+
+    def _parse_result(self, payload: dict) -> StepResult:
+        obs_data = payload.get("observation", {})
+        return StepResult(
+            observation=WordGameObservation(
+                done=payload.get("done", False),
+                reward=payload.get("reward"),
+                masked_word=obs_data.get("masked_word", ""),
+                guessed_letters=obs_data.get("guessed_letters", []),
+                attempts_remaining=obs_data.get("attempts_remaining", 0),
+                message=obs_data.get("message", ""),
+            ),
+            reward=payload.get("reward"),
+            done=payload.get("done", False),
+        )
+
+    def _parse_state(self, payload: dict) -> WordGameState:
+        return WordGameState(
+            episode_id=payload.get("episode_id"),
+            step_count=payload.get("step_count", 0),
+            target_word=payload.get("target_word", ""),
+            max_attempts=payload.get("max_attempts", 6),
+        )
+'''
+
+with open('word_game/client.py', 'w') as f:
+    f.write(client_code)
+
+# server/app.py
+app_code = '''
+from openenv.core.env_server import create_fastapi_app
+from ..models import WordGameAction, WordGameObservation
+from .environment import WordGameEnvironment
+
+app = create_fastapi_app(WordGameEnvironment, WordGameAction, WordGameObservation)
+'''
+
+with open('word_game/server/app.py', 'w') as f:
+    f.write(app_code)
+
+print('Created word_game/models.py  (Pydantic models)')
+print('Created word_game/client.py  (EnvClient subclass)')
+print('Created word_game/server/app.py')
+print()
+print('Next steps:')
+print('  1. Add server/environment.py with WordGameEnvironment class')
+print('  2. Test locally: uvicorn word_game.server.app:app --reload')
+print('  3. Deploy: openenv push --repo-id username/word-game')
+     
+6. The Client
+The client translates between your typed models and JSON over the wire. Three methods:
+
+class WordGameEnv(EnvClient[WordGameAction, WordGameObservation, WordGameState]):
+    def _step_payload(self, action):
+        return {"guess": action.guess}
+
+    def _parse_result(self, payload):
+        return StepResult(
+            observation=WordGameObservation(**payload),
+            reward=payload.get("reward", 0),
+            done=payload["done"],
+        )
+
+    def _parse_state(self, payload):
+        return WordGameState(**payload)
+Users of your environment would then write:
+
+from word_game import WordGameEnv, WordGameAction
+
+with WordGameEnv(base_url="https://username-word-game.hf.space").sync() as env:
+    result = env.reset()
+    result = env.step(WordGameAction(guess="e"))
+    print(result.observation.masked_word)
+7. Scaffold with openenv init
+Instead of writing everything by hand, use the CLI:
+
+openenv init word_game
+cd word_game
+# Edit models.py, server/environment.py, client.py
+uv run server           # Test locally
+openenv push             # Deploy to HF Spaces
+This creates the full directory structure. You fill in your types and game logic.
+
+Summary
+You built a complete OpenEnv environment:
+
+File	What it does	Lines of code
+models.py	Action, Observation, State types	~30
+server/environment.py	Game logic (reset, step, state)	~60
+client.py	HTTP client (3 parsing methods)	~25
+server/app.py	FastAPI wiring	~3
+The pattern is always the same: types → server logic → client → container.
+
+Next: Module 5 — Training a model to play games with GRPO.
+
+Module 5: Training with OpenEnv + TRL
+What is GRPO?
+Group Relative Policy Optimization is a reinforcement learning algorithm for fine-tuning LLMs. The intuition:
+
+Generate a group of completions for the same prompt
+Score each completion with reward functions
+Use the relative ranking within the group to update the policy
+No value model needed (unlike PPO). The group itself provides the baseline.
+
+GRPO works well for tasks where you can define reward functions — games, code generation, reasoning, structured output.
+
+The TRL + OpenEnv Integration
+TRL (Transformers Reinforcement Learning) provides GRPOTrainer with native OpenEnv support. The key abstraction is the rollout function — it defines how the model interacts with the environment during training.
+
+The loop:
+
+GRPOTrainer calls your rollout function with prompts
+Your function generates completions using the model
+Each completion is sent as an action to the environment
+The environment returns observations + rewards
+TRL uses the rewards to update the model
+trainer = GRPOTrainer(
+    model=model_name,
+    reward_funcs=[reward_correct, reward_greens, reward_yellows],
+    rollout_func=rollout_func,   # Your environment interaction
+    train_dataset=dataset,
+    args=grpo_config,
+)
+trainer.train()
+The Wordle Training Pipeline
+We'll train Qwen3-1.7B to play Wordle using the TextArena environment.
+
+Environment Setup
+from envs.textarena_env import TextArenaEnv
+
+env = TextArenaEnv(base_url="https://burtenshaw-textarena.hf.space")
+The TextArena Wordle environment:
+
+Accepts guesses as [word] (5-letter words in brackets)
+Returns feedback: G (green), Y (yellow), X (gray) for each letter
+6 attempts per game
+Reward: 1.0 for correct guess, 0.0 otherwise
+System Prompt
+The system prompt guides the model's strategy:
+
+system_prompt = """
+You are an expert Wordle solver.
+
+RULES:
+- Guess a 5-letter English word
+- Feedback: GREEN (correct position), YELLOW (wrong position), GRAY (not in word)
+- 6 attempts maximum
+
+RESPONSE FORMAT:
+Only respond with your guess in square brackets, e.g., [crane]
+
+STRATEGY:
+- Start with vowel-rich words: CRANE, SLATE, STARE
+- Use GREEN letters in their positions
+- Move YELLOW letters to new positions
+- Eliminate GRAY letters
+"""
+Reward Functions
+Multiple reward signals give the model richer gradient information:
+
+Reward	What it measures	Range
+reward_correct	Did the model solve it?	0.0 or 1.0
+reward_greens	How many green letters?	0.0 to 1.0
+reward_yellows	How many yellow letters?	0.0 to 1.0
+reward_repetition	Penalize repeated guesses	0.0 to 1.0
+Greens and yellows provide shaping signal even when the model doesn't win. Repetition penalty discourages the model from guessing the same word twice.
+
+The Rollout Function
+The rollout function plays one full Wordle game:
+
+def rollout_once(trainer, env, tokenizer, prompt, system_prompt, max_turns):
+    result = env.reset()
+    observation = result.observation
+
+    for turn in range(max_turns):
+        if result.done:
+            break
+
+        # Build prompt from game state
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": format_game_state(observation)},
+        ]
+
+        # Generate with the model
+        rollout = generate_rollout_completions(trainer, [messages])
+
+        # Parse guess and send to environment
+        guess = extract_guess(rollout["text"])
+        result = env.step(TextArenaAction(message=guess))
+        observation = result.observation
+
+    return {
+        "prompt_ids": ..., "completion_ids": ..., "logprobs": ...,
+        "correct_reward": ..., "green_reward": ...,
+    }
+GRPO Configuration
+grpo_config = GRPOConfig(
+    num_train_epochs=1,
+    learning_rate=5e-6,
+    gradient_accumulation_steps=64,
+    per_device_train_batch_size=1,
+    num_generations=2,
+    max_completion_length=8,
+    max_prompt_length=1400,
+    use_vllm=True,
+    vllm_mode="colocate",
+    vllm_gpu_memory_utilization=0.1,
+    gradient_checkpointing=True,
+    report_to="trackio",
+)
+Key settings:
+
+vLLM colocate mode — generation and training share one GPU
+gradient_accumulation_steps=64 — effective batch size without OOM
+max_completion_length=8 — Wordle guesses are short
+Hardware
+GPU: A100 40GB (Colab Pro or similar)
+Training time: ~90 minutes
+Peak memory: ~37GB
+What the Model Learns
+After training:
+
+Opens with strong words (CRANE, SLATE)
+Uses feedback to narrow down candidates
+Places confirmed letters in correct positions
+Still struggles with repeated guesses (common RL challenge)
+This is a starting point. Improvements:
+
+Longer training runs
+Stronger repetition penalties
+Larger models (Qwen3-8B, etc.)
+Custom environments (swap Wordle for anything)
+The Key Insight
+OpenEnv makes the environment a plug-in. The training pipeline stays the same — swap Wordle for your Module 4 word game, a coding environment, a math problem, or anything else. The rollout_func interface is the same.
+
+What's Next
+In the notebook, you'll run the full Wordle GRPO training pipeline on an A100.
+
+Key takeaway: OpenEnv + TRL gives you a standard way to train LLMs with environment feedback. Build the environment (Modules 1-4), plug it into GRPO, train.
+
+Module 5: Train a Wordle Agent with GRPO
+Fine-tune Qwen3-1.7B to play Wordle using GRPO (Group Relative Policy Optimization) via TRL and OpenEnv.
+
+Time: ~90 min (training) · Difficulty: Advanced · GPU: A100 required (Colab Pro or similar)
+
+Based on the TRL OpenEnv Wordle example.
+
+
+# Requires GPU (A100 recommended). Run on Colab Pro or similar.
+!pip install -Uq "trl>=0.17.0" openenv-core transformers datasets accelerate vllm trackio
+!git clone --depth=1 -q https://github.com/meta-pytorch/OpenEnv.git 2>/dev/null || true
+
+import sys, os
+repo = os.path.abspath('OpenEnv')
+for p in [repo, os.path.join(repo, 'src')]:
+    if p not in sys.path:
+        sys.path.insert(0, p)
+print("Setup complete!")
+     
+
+# Log in to Hugging Face (required for model access and pushing results)
+from huggingface_hub import notebook_login
+notebook_login()
+     
+1. Initialize the Environment
+Connect to the TextArena Wordle environment hosted on HF Spaces.
+
+For production use: Duplicate the Space to your own account to avoid concurrency limits.
+
+
+from envs.textarena_env import TextArenaEnv
+
+textarena_url = 'https://burtenshaw-textarena.hf.space'  # Duplicate this Space for production use!
+
+# Verify connection
+with TextArenaEnv(base_url=textarena_url).sync() as _check:
+    result = _check.reset()
+    print(f'Connected to: {textarena_url}')
+    print(f'Prompt preview: {str(result.observation.prompt)[:100]}...')
+
+# Create a persistent sync client for training.
+# A single WebSocket connection is reused across all rollouts instead of
+# opening/closing one per episode, which matters at training throughput.
+env = TextArenaEnv(base_url=textarena_url)
+sync_env = env.sync()
+sync_env.connect()
+print('Persistent training connection established.')
+     
+2. Init Model and Tokenizer
+
+from transformers import AutoTokenizer
+
+model_name = "Qwen/Qwen3-1.7B"
+tokenizer = AutoTokenizer.from_pretrained(model_name)
+tokenizer.pad_token = tokenizer.eos_token
+print(f"Model: {model_name}")
+     
+3. Define the System Prompt
+
+system_prompt = """
+You are an expert Wordle solver with deep knowledge of English vocabulary, letter frequency patterns, and optimal guessing strategies.
+
+## GAME RULES
+
+1. The target is a 5-letter English word
+2. You have 6 attempts to guess the correct word
+3. After each guess, you receive color-coded feedback:
+   - GREEN: Letter is correct and in the correct position
+   - YELLOW: Letter is in the word but in the wrong position
+   - GRAY: Letter is not in the word at all
+4. All guesses must be valid 5-letter English words
+5. You cannot reuse a word you've already guessed
+
+## RESPONSE FORMAT
+
+Only respond with your next guess in square brackets, e.g., [crane].
+
+## STRATEGIC APPROACH
+
+Do not repeat the same guess twice.
+
+### Opening Strategy
+- Start with words rich in common vowels (A, E, I, O, U) and consonants (R, S, T, L, N)
+- Optimal starters: CRANE, SLATE, STARE, AROSE, IRATE
+
+### Mid-Game Strategy
+- Use confirmed GREEN letters in their correct positions
+- Place YELLOW letters in different positions than where they appeared
+- Eliminate GRAY letters from consideration
+
+## YOUR GOAL
+
+Solve the Wordle in as few guesses as possible.
+"""
+     
+4. Helper Functions
+
+def make_user_prompt(prompt_text, messages):
+    """Build a structured prompt from game state and message history."""
+    history = format_history(messages)
+    prompt_section = prompt_text.strip() if prompt_text.strip() else "Wordle-v0"
+    history_section = history if history else "[PROMPT] Awaiting first feedback."
+    return (
+        f"Game prompt:\n{prompt_section}\n\n"
+        f"Conversation so far:\n{history_section}\n\n"
+        "Reply with your next guess enclosed in square brackets."
+    )
+
+
+def format_history(messages):
+    """Format message history with category tags."""
+    lines = []
+    for message in messages:
+        tag = message.category or "MESSAGE"
+        content = message.content.strip()
+        if content:
+            lines.append(f"[{tag}] {content}")
+    return "\n".join(lines)
+
+
+def scale_repetition_score(previous_occurrences, max_occurrences):
+    """Scale repetition penalty: 1.0 = novel guess, 0.0 = fully repeated."""
+    if max_occurrences == 0:
+        return 0.0
+    return (max_occurrences - previous_occurrences) / max_occurrences
+
+
+print("Helper functions defined.")
+     
+5. Define the Rollout Function
+The rollout function plays one full Wordle game per prompt. It's called by GRPOTrainer during training.
+
+
+from collections import defaultdict
+from envs.textarena_env.models import TextArenaAction
+from envs.textarena_env.rewards import extract_feedback_counts, extract_guess, extract_wordle_feedback
+from trl.experimental.openenv import generate_rollout_completions
+
+
+def rollout_once(trainer, sync_env, tokenizer, dataset_prompt, system_prompt, max_turns):
+    """Execute one full Wordle episode using an already-connected sync client."""
+    result = sync_env.reset()
+    observation = result.observation
+
+    prompt_ids = []
+    completion_ids = []
+    logprobs = []
+    green_scores = []
+    yellow_scores = []
+    repetition_scores = []
+    correct_scores = []
+    guess_counts = defaultdict(int)
+
+    for _turn in range(max_turns):
+        if result.done:
+            break
+
+        base_prompt = observation.prompt or dataset_prompt
+        user_prompt = make_user_prompt(base_prompt, observation.messages)
+        messages = [
+            {'role': 'system', 'content': system_prompt},
+            {'role': 'user', 'content': user_prompt},
+        ]
+        prompt_text = tokenizer.apply_chat_template(
+            messages,
+            add_generation_prompt=True,
+            tokenize=False,
+            enable_thinking=False,
+        )
+
+        rollout_outputs = generate_rollout_completions(trainer, [prompt_text])[0]
+        prompt_ids.extend(rollout_outputs['prompt_ids'])
+        completion_ids.extend(rollout_outputs['completion_ids'])
+        logprobs.extend(rollout_outputs['logprobs'])
+        completion_text = rollout_outputs.get('text') or tokenizer.decode(
+            rollout_outputs['completion_ids'], skip_special_tokens=True
+        )
+
+        guess = extract_guess(completion_text)
+        result = sync_env.step(TextArenaAction(message=guess))
+        observation = result.observation
+        correct_score = float(result.reward or 0.0)
+        feedback = extract_wordle_feedback(observation)
+
+        previous_occurrences = guess_counts[guess]
+        repetition_score = max(0.0, 1.0 - previous_occurrences)
+        guess_counts[guess] += 1
+
+        if not feedback:
+            green_score, yellow_score = 0.0, 0.0
+        else:
+            green_count, yellow_count = extract_feedback_counts(feedback)
+            green_score = green_count / 5.0
+            yellow_score = yellow_count / 5.0
+
+        repetition_scores.append(repetition_score)
+        green_scores.append(green_score)
+        yellow_scores.append(yellow_score)
+        correct_scores.append(correct_score)
+
+    return {
+        'prompt_ids': prompt_ids,
+        'completion_ids': completion_ids,
+        'logprobs': logprobs,
+        'correct_reward': correct_scores[-1] if correct_scores else 0.0,
+        'green_reward': green_scores[-1] if green_scores else 0.0,
+        'yellow_reward': yellow_scores[-1] if yellow_scores else 0.0,
+        'repetition_reward': repetition_scores[-1] if repetition_scores else 0.0,
+    }
+
+
+def rollout_func(prompts, trainer=None):
+    """Rollout function called by GRPOTrainer. Uses the module-level sync_env."""
+    episode_prompt_ids = []
+    episode_completion_ids = []
+    episode_logprobs = []
+    correctness_rewards = []
+    green_rewards = []
+    yellow_rewards = []
+    repetition_rewards = []
+
+    for prompt_text in prompts:
+        episode = rollout_once(
+            trainer=trainer,
+            sync_env=sync_env,     # Persistent connection — no reconnect per episode
+            tokenizer=tokenizer,
+            dataset_prompt=prompt_text,
+            system_prompt=system_prompt,
+            max_turns=6,
+        )
+        episode_prompt_ids.append(episode['prompt_ids'])
+        episode_completion_ids.append(episode['completion_ids'])
+        episode_logprobs.append(episode['logprobs'])
+        correctness_rewards.append(episode['correct_reward'])
+        green_rewards.append(episode['green_reward'])
+        yellow_rewards.append(episode['yellow_reward'])
+        repetition_rewards.append(episode['repetition_reward'])
+
+    return {
+        'prompt_ids': episode_prompt_ids,
+        'completion_ids': episode_completion_ids,
+        'logprobs': episode_logprobs,
+        'correct_reward': correctness_rewards,
+        'green_reward': green_rewards,
+        'yellow_reward': yellow_rewards,
+        'repetition_reward': repetition_rewards,
+    }
+
+
+print('Rollout functions defined.')
+     
+6. Define Reward Functions
+Four reward signals for richer gradient information.
+
+
+def reward_correct(completions, **kwargs):
+    rewards = kwargs.get("correct_reward")
+    return [float(r) for r in rewards] if rewards else [0.0] * len(completions)
+
+def reward_greens(completions, **kwargs):
+    rewards = kwargs.get("green_reward")
+    return [float(r) for r in rewards] if rewards else [0.0] * len(completions)
+
+def reward_yellows(completions, **kwargs):
+    rewards = kwargs.get("yellow_reward")
+    return [float(r) for r in rewards] if rewards else [0.0] * len(completions)
+
+def reward_repetition(completions, **kwargs):
+    rewards = kwargs.get("repetition_reward")
+    return [float(r) for r in rewards] if rewards else [0.0] * len(completions)
+
+print("Reward functions: correct, greens, yellows, repetition")
+     
+7. Create Dataset
+
+from datasets import Dataset
+
+dataset_size = 1000
+dataset = Dataset.from_dict({"prompt": ["Play Wordle like an expert."] * dataset_size})
+print(f"Dataset: {len(dataset)} prompts")
+     
+8. Configure GRPO Training
+
+from trl import GRPOConfig
+
+output_dir = "wordle-grpo-Qwen3-1.7B"
+
+grpo_config = GRPOConfig(
+    num_train_epochs=1,
+    learning_rate=5e-6,
+    gradient_accumulation_steps=64,
+    per_device_train_batch_size=1,
+    warmup_steps=20,
+    num_generations=2,
+    max_completion_length=8,
+    max_prompt_length=1400,
+    use_vllm=True,
+    vllm_mode="colocate",
+    vllm_gpu_memory_utilization=0.1,
+    output_dir=output_dir,
+    report_to="trackio",
+    trackio_space_id=output_dir,
+    logging_steps=1,
+    save_steps=10,
+    gradient_checkpointing=True,
+    gradient_checkpointing_kwargs={"use_reentrant": False},
+    push_to_hub=True,
+)
+
+print(f"Output: {output_dir}")
+print(f"vLLM mode: colocate (generation + training on same GPU)")
+     
+9. Create Trainer and Train
+
+from trl import GRPOTrainer
+
+trainer = GRPOTrainer(
+    model=model_name,
+    processing_class=tokenizer,
+    reward_funcs=[
+        reward_correct,
+        reward_greens,
+        reward_yellows,
+        reward_repetition,
+    ],
+    train_dataset=dataset,
+    args=grpo_config,
+    rollout_func=rollout_func,
+)
+     
+
+# Check GPU before training
+import torch
+gpu_stats = torch.cuda.get_device_properties(0)
+start_gpu_memory = round(torch.cuda.max_memory_reserved() / 1024 / 1024 / 1024, 3)
+max_memory = round(gpu_stats.total_memory / 1024 / 1024 / 1024, 3)
+print(f"GPU: {gpu_stats.name} — {max_memory} GB total, {start_gpu_memory} GB reserved")
+     
+
+# Train (~90 minutes on A100)
+trainer_stats = trainer.train()
+     
+
+# Memory stats after training
+used_memory = round(torch.cuda.max_memory_reserved() / 1024 / 1024 / 1024, 3)
+used_for_training = round(used_memory - start_gpu_memory, 3)
+
+print(f"Training time: {round(trainer_stats.metrics['train_runtime']/60, 1)} minutes")
+print(f"Peak memory: {used_memory} GB ({round(used_memory/max_memory*100, 1)}% of {max_memory} GB)")
+print(f"Memory for training: {used_for_training} GB")
+     
+10. Save and Push
+
+# Close the persistent environment connection before saving
+sync_env.close()
+
+trainer.save_model(output_dir)
+trainer.push_to_hub()
+print(f'Model saved to {output_dir} and pushed to Hub.')
+     
+11. Evaluate: Play Wordle with the Trained Model
+
+from transformers import AutoModelForCausalLM
+from envs.textarena_env.models import TextArenaAction
+from envs.textarena_env.rewards import extract_guess
+
+# Load the fine-tuned model (replace with your HF repo id if you pushed)
+fine_tuned_model = AutoModelForCausalLM.from_pretrained(
+    output_dir, torch_dtype='auto', device_map='auto'
+)
+
+
+def play_wordle(sync_env, model, tokenizer, max_turns=6):
+    """Play one Wordle game and print each turn."""
+    result = sync_env.reset()
+    observation = result.observation
+    print(f'Prompt: {observation.prompt[:100]}...')
+
+    for turn in range(max_turns):
+        if result.done:
+            break
+
+        user_prompt = make_user_prompt(observation.prompt, observation.messages)
+        messages = [
+            {'role': 'system', 'content': system_prompt},
+            {'role': 'user', 'content': user_prompt},
+        ]
+        prompt_text = tokenizer.apply_chat_template(
+            messages, add_generation_prompt=True,
+            tokenize=False, enable_thinking=False,
+        )
+
+        model_inputs = tokenizer([prompt_text], return_tensors='pt').to(model.device)
+        generated_ids = model.generate(**model_inputs, max_new_tokens=512)
+        output_ids = generated_ids[0][len(model_inputs.input_ids[0]):]
+        generated_text = tokenizer.decode(output_ids, skip_special_tokens=True)
+        guess = extract_guess(generated_text)
+
+        print(f'\nTurn {turn + 1}: {guess}')
+        result = sync_env.step(TextArenaAction(message=guess))
+        observation = result.observation
+        for msg in observation.messages:
+            print(f'  [{msg.category}] {msg.content}')
+
+    print(f'\nResult: reward={result.reward}, done={result.done}')
+
+
+# Evaluation uses a fresh per-game context (not the training connection)
+eval_env = TextArenaEnv(base_url=textarena_url)
+with eval_env.sync() as eval_sync:
+    play_wordle(eval_sync, fine_tuned_model, tokenizer)
+     
+Summary
+What you did:
+
+Connected to the TextArena Wordle environment via OpenEnv
+Defined a system prompt, rollout function, and 4 reward signals
+Trained Qwen3-1.7B with GRPO for ~90 minutes on an A100
+Evaluated the trained model on live Wordle games
+The key insight: OpenEnv makes the environment a plug-in. Swap Wordle for any other OpenEnv environment — your Module 4 word game, a coding environment, a math problem — and the training pipeline stays the same.
+
+What's next
+Improve the model: Longer training, larger models, better reward shaping
+Build your own environment: Use Module 4's pattern, plug it into this pipeline
+Scale up: See the Scaling appendix for multi-container deployment
+Explore the Hub: Browse openenv environments for inspiration
+
+#!/usr/bin/env python3
+"""
+Validate code cells in Jupyter notebooks.
+
+Usage:
+    python scripts/validate_notebooks.py
+
+Behaviour:
+    1. Find all *.ipynb files in the repo.
+    2. Extract every code cell.
+    3. Syntax-check every cell (compile).
+    4. For cells that have no network calls / subprocess / LLM imports,
+       also *execute* them in a shared namespace per notebook
+       (so cells can depend on definitions from earlier cells).
+    5. Report pass / skip / fail for every cell.
+"""
+
+import json
+import re
+import sys
+import traceback
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+REPO_ROOT = Path(__file__).parent.parent
+
+SKIP_EXECUTION_PATTERNS = [
+    # shell / network
+    r"!pip",
+    r"!git",
+    r"!find",
+    r"!cat",
+    r"subprocess",
+    r"uvicorn",
+    r"notebook_login",
+    # live environment connections
+    r"\.hf\.space",
+    r"localhost:\d+",
+    r"EnvClient\(",
+    r"TextArenaEnv\(",
+    r"OpenSpielEnv\(",
+    r"EchoEnv\(",
+    # LLM / GPU
+    r"AutoModelForCausalLM",
+    r"AutoTokenizer",
+    r"GRPOTrainer",
+    r"GRPOConfig",
+    r"trainer\.",
+    r"from_pretrained",
+    r"torch\.cuda",
+    r"generate_rollout_completions",
+    # imports that won't be available locally
+    r"from envs\.",
+    r"from openenv",
+    r"from trl",
+    r"from transformers",
+    r"from datasets",
+    r"from huggingface_hub",
+    # file system mutations or reads that depend on prior cloned/created files
+    r'os\.makedirs',
+    r'open\(.+, *["\']w["\']',
+    r'open\(env_file',
+    r"shutil\.",
+    r"echo-env-modified",
+    r"word_game/",
+    # cleanup / teardown depending on skipped setup
+    r"server\.terminate",
+    r"server\.wait",
+    r"server\.pid",
+    # training utilities
+    r"import trackio",
+]
+
+_SKIP_RE = re.compile("|".join(SKIP_EXECUTION_PATTERNS))
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def find_notebooks():
+    return sorted(REPO_ROOT.rglob("*.ipynb"))
+
+
+def extract_code_cells(nb_path: Path):
+    """Return list of (cell_index, source_str) for code cells."""
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    cells = []
+    for i, cell in enumerate(nb.get("cells", [])):
+        if cell.get("cell_type") == "code":
+            source = "".join(cell.get("source", []))
+            if source.strip():
+                cells.append((i, source))
+    return cells
+
+
+def should_skip_execution(code: str) -> bool:
+    return bool(_SKIP_RE.search(code))
+
+
+def syntax_check(code: str, label: str) -> tuple[bool, str]:
+    # Strip Jupyter magic / shell commands for syntax check
+    lines = []
+    for line in code.split("\n"):
+        stripped = line.lstrip()
+        if stripped.startswith("!") or stripped.startswith("%"):
+            lines.append(f"# SHELL: {line}")
+        else:
+            lines.append(line)
+    cleaned = "\n".join(lines)
+    try:
+        compile(cleaned, label, "exec")
+        return True, ""
+    except SyntaxError as e:
+        return False, f"SyntaxError at line {e.lineno}: {e.msg}"
+
+
+def execute_cell(code: str, ns: dict, label: str) -> tuple[bool, str]:
+    # Strip shell / magic lines
+    lines = []
+    for line in code.split("\n"):
+        stripped = line.lstrip()
+        if stripped.startswith("!") or stripped.startswith("%"):
+            lines.append(f"# SHELL: {line}")
+        else:
+            lines.append(line)
+    cleaned = "\n".join(lines)
+    try:
+        exec(compile(cleaned, label, "exec"), ns)  # noqa: S102
+        return True, ""
+    except Exception:
+        return False, traceback.format_exc(limit=5)
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+
+def main():
+    notebooks = find_notebooks()
+    total = 0
+    passed = 0
+    skipped = 0
+    failed = 0
+    failures = []
+
+    for nb_path in notebooks:
+        rel = nb_path.relative_to(REPO_ROOT)
+        print(f"\n{'='*60}")
+        print(f"Notebook: {rel}")
+        print("=" * 60)
+
+        cells = extract_code_cells(nb_path)
+        if not cells:
+            print("  (no code cells)")
+            continue
+
+        # Shared namespace so cells can reference each other
+        nb_ns = {}
+
+        for cell_idx, code in cells:
+            total += 1
+            label = f"cell[{cell_idx}]"
+
+            # 1. Syntax check
+            ok, err = syntax_check(code, label)
+            if not ok:
+                failed += 1
+                failures.append((f"{rel} {label}", "SYNTAX", err, code))
+                print(f"  FAIL  {label}: {err}")
+                continue
+
+            # 2. Execution (only for pure-logic cells)
+            if should_skip_execution(code):
+                skipped += 1
+                print(f"  SKIP  {label}")
+                continue
+
+            ok, err = execute_cell(code, nb_ns, label)
+            if ok:
+                passed += 1
+                print(f"  PASS  {label}")
+            else:
+                failed += 1
+                failures.append((f"{rel} {label}", "RUNTIME", err, code))
+                print(f"  FAIL  {label}")
+                for line in err.strip().split("\n")[:4]:
+                    print(f"        {line}")
+
+    print()
+    print("=" * 70)
+    print(f"Results: {total} cells | {passed} PASS | {skipped} SKIP | {failed} FAIL")
+    print("=" * 70)
+
+    if failures:
+        print("\nFailed cells:\n")
+        for label, kind, err, code in failures:
+            print(f"--- {kind}: {label} ---")
+            print(err.strip())
+            print()
+
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+
+
+
+
+
+    #!/usr/bin/env python3
+"""
+Validate Python code blocks extracted from Markdown files.
+
+Usage:
+    python scripts/validate_snippets.py [--fix]
+
+Behaviour:
+    1. Find all *.md files in the repo (excluding .git).
+    2. Extract every ```python ... ``` fenced code block.
+    3. Syntax-check every block (compile).
+    4. For blocks that have no network calls / subprocess / LLM imports,
+       also *execute* them in an isolated namespace.
+    5. Report pass / skip / fail for every block.
+
+Network / LLM blocks are detected heuristically and only syntax-checked —
+they are marked SKIP (execution) but still must parse cleanly.
+"""
+
+import ast
+import re
+import sys
+import traceback
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+REPO_ROOT = Path(__file__).parent.parent
+SKIP_EXECUTION_PATTERNS = [
+    # network / live environment calls
+    r"\.hf\.space",
+    r"localhost:\d+",
+    r"subprocess",
+    r"uvicorn",
+    r"openenv push",
+    r"git clone",
+    # LLM / GPU
+    r"AutoModelForCausalLM",
+    r"GRPOTrainer",
+    r"GRPOConfig",
+    r"trainer\.train",
+    r"notebook_login",
+    r"from_pretrained",
+    r"torch\.cuda",
+    # package installation (side effects)
+    r"!pip",
+    r"pip install",
+    # file system mutations we don't want
+    r'os\.makedirs',
+    r'open\(.+, *["\']w["\']',
+    # imports that won't be available locally
+    r"from envs\.",
+    r"from openenv",
+    r"from trl",
+    r"from transformers",
+    r"from datasets",
+    r"import trackio",
+    # pseudo-code / class skeletons with undefined names
+    r"class \w+\(ABC\)",
+    r"class \w+\(Environment\)",
+    r"class \w+\(EnvClient\)",
+    r"class \w+\(HTTPEnvClient\)",
+    r"while not done:",
+    r"policy\.choose",
+    r"environment\.observe",
+    # standalone env calls without context
+    r"^env\.(reset|step|state)\(",
+]
+
+_SKIP_RE = re.compile("|".join(SKIP_EXECUTION_PATTERNS))
+
+FENCE_RE = re.compile(r"```python\n(.*?)```", re.DOTALL)
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def find_markdown_files():
+    return sorted(REPO_ROOT.rglob("*.md"))
+
+
+def extract_snippets(md_path: Path):
+    """Return list of (heading_context, code_str) tuples."""
+    text = md_path.read_text(encoding="utf-8")
+    snippets = []
+    last_heading = "(top-level)"
+    for line in text.split("\n"):
+        if line.startswith("#"):
+            last_heading = line.strip()
+    # Re-do properly: track heading as we scan
+    current_heading = "(top-level)"
+    pos = 0
+    for m in FENCE_RE.finditer(text):
+        # Find last heading before this match
+        before = text[:m.start()]
+        heading_matches = list(re.finditer(r"^#+.+", before, re.MULTILINE))
+        if heading_matches:
+            current_heading = heading_matches[-1].group().strip()
+        snippets.append((current_heading, m.group(1)))
+    return snippets
+
+
+def should_skip_execution(code: str) -> bool:
+    return bool(_SKIP_RE.search(code))
+
+
+def syntax_check(code: str) -> tuple[bool, str]:
+    try:
+        compile(code, "<snippet>", "exec")
+        return True, ""
+    except SyntaxError as e:
+        return False, f"SyntaxError at line {e.lineno}: {e.msg}"
+
+
+def execute_snippet(code: str) -> tuple[bool, str]:
+    ns = {}
+    try:
+        exec(compile(code, "<snippet>", "exec"), ns)  # noqa: S102
+        return True, ""
+    except Exception:
+        return False, traceback.format_exc(limit=5)
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+
+def main():
+    md_files = find_markdown_files()
+    total = 0
+    passed = 0
+    skipped = 0
+    failed = 0
+    failures = []
+
+    for md_path in md_files:
+        rel = md_path.relative_to(REPO_ROOT)
+        snippets = extract_snippets(md_path)
+        if not snippets:
+            continue
+
+        for i, (heading, code) in enumerate(snippets):
+            total += 1
+            label = f"{rel} [{heading}] snippet #{i+1}"
+
+            # 1. Syntax check (always)
+            ok, err = syntax_check(code)
+            if not ok:
+                failed += 1
+                failures.append((label, "SYNTAX", err, code))
+                print(f"  FAIL  {label}")
+                print(f"        {err}")
+                continue
+
+            # 2. Execution check (only for pure-logic blocks)
+            if should_skip_execution(code):
+                skipped += 1
+                print(f"  SKIP  {label}")
+                continue
+
+            ok, err = execute_snippet(code)
+            if ok:
+                passed += 1
+                print(f"  PASS  {label}")
+            else:
+                failed += 1
+                failures.append((label, "RUNTIME", err, code))
+                print(f"  FAIL  {label}")
+                # Print first 3 lines of traceback
+                for line in err.strip().split("\n")[:4]:
+                    print(f"        {line}")
+
+    print()
+    print("=" * 70)
+    print(f"Results: {total} snippets | {passed} PASS | {skipped} SKIP | {failed} FAIL")
+    print("=" * 70)
+
+    if failures:
+        print("\nFailed snippets:\n")
+        for label, kind, err, code in failures:
+            print(f"--- {kind}: {label} ---")
+            print(err.strip())
+            print()
+
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+
+
+
+
+
+    Building RL Environments with OpenEnv
+A hands-on course for ML engineers, researchers, and hobbyists who want to use and build RL environments for LLM training.
+
+5 modules · ~45-60 min each · Markdown + Jupyter notebooks
+
+Prerequisites
+Basic Python
+Familiarity with the Hugging Face ecosystem
+No RL experience required
+How to Use This Course
+Each module has two parts:
+
+README.md — Concepts, architecture, context. Read this first.
+notebook.ipynb — Hands-on code. Open in Google Colab and run top-to-bottom.
+Open In Colab
+
+Modules
+#	Module	What You'll Learn	Notebook
+1	Why OpenEnv?	The RL loop, why Gym falls short, OpenEnv architecture	Open →
+2	Using Existing Environments	Environment Hub, type-safe models, policies, competition	Open →
+3	Deploying Environments	Local dev, Docker, HF Spaces, openenv push	Open →
+4	Building Your Own Environment	The 3-component pattern, scaffold → deploy	Open →
+5	Training with OpenEnv + TRL	GRPO, reward functions, Wordle training	Open →
+Quick Start
+# Install OpenEnv core
+pip install openenv-core
+
+# Clone the OpenEnv repo to get typed environment clients
+git clone https://github.com/meta-pytorch/OpenEnv.git
+import sys, os
+repo = os.path.abspath('OpenEnv')
+sys.path.insert(0, repo)
+sys.path.insert(0, os.path.join(repo, 'src'))
+
+# Echo environment — uses MCP tool-calling interface
+from envs.echo_env import EchoEnv
+
+with EchoEnv(base_url="https://openenv-echo-env.hf.space").sync() as env:
+    env.reset()
+    response = env.call_tool("echo_message", message="Hello, OpenEnv!")
+    print(response)  # Hello, OpenEnv!
+
+# OpenSpiel environments — use standard reset/step interface
+from envs.openspiel_env import OpenSpielEnv
+from envs.openspiel_env.models import OpenSpielAction
+
+with OpenSpielEnv(base_url="https://openenv-openspiel-catch.hf.space").sync() as env:
+    result = env.reset()
+    result = env.step(OpenSpielAction(action_id=1, game_name="catch"))
+    print(result.observation.legal_actions)
+Every standard OpenEnv environment uses the same 3-method interface: reset(), step(), state().
+
+Links
+OpenEnv GitHub
+Environment Hub Collection
+TRL Documentation
+Bonus: Scaling OpenEnv
+For production workloads beyond a single container, see the scaling appendix below.
+
+WebSocket vs HTTP
+OpenEnv uses WebSocket (/ws) for persistent sessions instead of stateless HTTP. Each step() call is a lightweight frame (~0.1ms overhead) over an existing connection, vs TCP handshake overhead (~10-50ms) with HTTP.
+
+One container handles many isolated sessions — each WebSocket connection gets its own environment instance server-side.
+
+WebSocket vs HTTP
+
+Single Container Scaling
+Before adding containers, maximize a single deployment:
+
+Variable	Default	Description
+WORKERS	4	Uvicorn worker processes
+MAX_CONCURRENT_ENVS	100	Max WebSocket sessions per worker
+With 8 workers, a single container can handle ~2,048 concurrent sessions for simple text environments.
+
+Multi-Container with Load Balancing
+When a single container isn't enough, deploy multiple containers behind Envoy:
+
+Setup	Containers	Sessions/container	Total capacity
+Single	1	100	100
+4× containers	4	100	400
+8× containers	8	100	800
+Benchmark Results
+Infrastructure	Max Concurrent (WS)	Cores	Sessions/Core
+HF Spaces (free)	128	2	64
+Local Uvicorn	2,048	8	256
+Local Docker	2,048	8	256
+SLURM multi-node	16,384	96	171
+Scaling
+
+For full scaling experiments and code, see burtenshaw/openenv-scaling.
+
+Recommendations
+Development / moderate load (<2K concurrent): Single Uvicorn or Docker container. Best per-core efficiency (256 sessions/core).
+Demos and published environments: HF Spaces free tier, reliable up to 128 concurrent sessions.
+Large-scale training (>2K concurrent): Multi-node with Envoy load balancer. See tutorial/03-scaling.md.
+
+
+# OpenEnv Course — Python dependencies
+#
+# Install everything needed to run all 5 modules:
+#   pip install -r requirements.txt
+#
+# GPU (A100 40GB) is only required for Module 5 (GRPO training).
+
+# Core OpenEnv framework
+openenv-core>=0.2.2
+
+# Server-side dependencies (needed to run environments locally in Module 3)
+fastapi>=0.104.0
+uvicorn>=0.24.0
+fastmcp>=3.0.0
+pydantic>=2.0.0
+
+# Module 5: LLM training
+trl>=0.17.0
+transformers>=4.40.0
+datasets>=2.18.0
+accelerate>=0.28.0
+# vllm           # Uncomment for Module 5 (requires CUDA + Linux)
+# bitsandbytes   # Uncomment for Module 5 quantisation
+
+# Experiment tracking (Module 5)
+trackio
+
+# HF Hub utilities
+huggingface-hub>=0.22.0
+

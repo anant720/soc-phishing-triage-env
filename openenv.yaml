@@ -5,19 +5,52 @@ description: >
   An AI agent acts as a Tier-1 SOC analyst: investigates Windows Sysmon log bundles
   (50–200 logs per incident), identifies attack type, triggers emergency backups on
   compromised hosts, and submits a classified verdict scored 0.0–1.0.
+  Built for the Meta × Hugging Face OpenEnv Hackathon.
+
+# [PS-L26] HF Space must be tagged with 'openenv' for automated Space discovery
+tags:
+  - openenv
+  - cybersecurity
+  - soc
+  - incident-response
+  - reinforcement-learning
 
 hf_space: anant72/soc-phishing-triage-env
+
+author: Anant Suthar
+license: MIT
+domain: cybersecurity
 
 server:
   port: 7860
   host: "0.0.0.0"
   dockerfile: Dockerfile
 
+# [PS-L91] All three endpoints must be declared and typed
+env_interface:
+  ws_endpoint: /ws              # WebSocket — OpenEnv EnvClient persistent session
+  reset_endpoint: /reset        # POST — start new episode
+  step_endpoint: /step          # POST — submit action
+  state_endpoint: /state        # GET  — episode state (ground truth)
+  grader_endpoint: /grader      # GET  — deterministic score
+  health_endpoint: /health      # GET  — liveness probe
+  web_endpoint: /web            # GET  — UI redirect (OpenEnv standard)
+  action_schema: LogTriageAction
+  observation_schema: LogTriageObservation
+  state_schema: LogTriageState
+
+# [PS-L108] Must run on 2 vCPU / 8 GB
+hardware_requirements:
+  min_memory_gb: 2
+  min_vcpus: 1
+
 environment:
   max_steps_per_episode: 28    # Medium-tier default; Easy=20, Hard=40
   tasks:
-    - id: easy
+    - id: alert_triage
+      name: "Alert Triage (Easy)"
       tier: Easy
+      difficulty: easy
       description: >
         ~50 Sysmon logs from 1 host. PowerShell -EncodedCommand beaconing to a
         C2 domain, OR registry Run key written by a suspicious process.
@@ -25,8 +58,10 @@ environment:
       max_steps: 20
       ideal_steps: 6
 
-    - id: medium
+    - id: incident_investigation
+      name: "Incident Investigation (Medium)"
       tier: Medium
+      difficulty: medium
       description: >
         ~100 Sysmon logs from 1-2 hosts. Registry persistence + suspicious
         outbound IP; agent must correlate process tree with threat-intel.
@@ -34,8 +69,10 @@ environment:
       max_steps: 28
       ideal_steps: 9
 
-    - id: hard
+    - id: incident_response_planning
+      name: "Incident Response Planning (Hard)"
       tier: Hard
+      difficulty: hard
       description: >
         ~200 Sysmon logs across 2-4 hosts. Lateral movement, ransomware kill-chain,
         or LOLBins (wmic/mshta/certutil). No obvious malware name. Requires
@@ -53,13 +90,14 @@ environment:
     timeout_penalty:     -0.30
 
   grader_components:
-    verdict:              0.30
-    tools_malicious:      0.25
-    tools_benign:         0.35
-    attack_type:          0.20
-    backup_malicious:     0.15
-    no_false_backup:      0.25
-    efficiency:           0.10
+    _note: "Malicious path sums to 1.0; benign path also sums to 1.0 (different weights)"
+    verdict:              0.30   # both paths
+    tools_malicious:      0.25   # malicious path
+    tools_benign:         0.35   # benign path
+    attack_type:          0.20   # malicious path only
+    backup_malicious:     0.15   # malicious path
+    no_false_backup:      0.25   # benign path
+    efficiency:           0.10   # both paths
 
   grader_penalties:
     wrong_verdict:       -0.25

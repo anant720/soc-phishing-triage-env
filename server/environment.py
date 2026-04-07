@@ -8,21 +8,24 @@ Each episode:
 
 Reward design
 -------------
-  +1.0   correct verdict (malicious/benign/escalate-on-ambiguous)
-  -1.0   wrong verdict
-  -0.2   escalate on a clear-cut case
-  +0.1   each successful, *unique* tool call
-  -0.1   schema / tool error
-  -0.05  per-step penalty (every turn)
-  -0.5   episode timeout (no verdict within max_steps)
+I tried to make this dense so the agent gets signal every step, not just
+when it finally submits a verdict. Real SOC analysts get "feedback" from
+every tool they run (either it reveals something or it doesn't) — I tried
+to capture that here.
 
-  Attack type bonus (applied on top of correct verdict):
-  +0.3   correct attack_type classification (c2_beacon/ransomware/etc.)
-  -0.2   wrong attack_type (still correct verdict)
+  Terminal (verdict submission):
+    grader_score        the 0.0–1.0 grader score (correct verdict => positive)
+    -1.0                wrong verdict => strong negative
+    -0.2                escalating a clear-cut case
 
-  Backup bonus:
-  +0.2   trigger_backup called on a host that IS in affected_hosts before/at verdict
-  +0.0   no backup triggered on malicious episode (no deduction, partial credit only)
+  Per-step investigation rewards (dense signals):
+    +0.05               first time calling a unique tool (new info = good)
+    +0.03               calling a tool that is in the required group for this tier
+                        (this rewards actually useful investigation, not random clicks)
+    -0.02               calling the exact same tool+params combo again (stop repeating!)
+    -0.05               tool schema/param error
+    -0.02               per-step penalty (keeps the agent from stalling forever)
+    -0.30               timeout (no verdict within max_steps — punish procrastination)
 """
 from __future__ import annotations
 
@@ -71,34 +74,58 @@ except ImportError:
 
 
 # ---------------------------------------------------------------------------
-# Reward constants  (kept small so episode cumulative stays in [-1.0, +1.0])
+# Reward constants — kept small so per-step rewards don't drown out the
+# terminal verdict signal. Think of these as "breadcrumbs" that guide the
+# agent toward a good investigation strategy.
 # ---------------------------------------------------------------------------
-# Terminal verdict rewards — use the grader score directly (0.0–1.0 range)
-# Wrong verdict always = -1.0 so the agent is strongly penalised.
-REWARD_WRONG_VERDICT     = -1.0  # wrong verdict = strong negative signal
-REWARD_ESCALATE_CLEAR    = -0.2  # escalating a clear-cut case
 
-# Per-step shaping rewards — small so they don't dominate the terminal signal
-REWARD_TOOL_SUCCESS      =  0.05  # each new unique tool call
-REWARD_TOOL_ERROR        = -0.05  # schema / bad-param error
-REWARD_STEP_PENALTY      = -0.02  # per-step penalty (anti-loop)
-REWARD_TIMEOUT_PENALTY   = -0.30  # no verdict within max_steps
+# Terminal rewards — only on submit_verdict
+REWARD_WRONG_VERDICT     = -1.0   # strong punishment for wrong verdict
+REWARD_ESCALATE_CLEAR    = -0.2   # don't escalate when it's obvious
 
-# Max steps per tier — higher log volumes need more investigation steps
+# Per-step dense rewards — every action gives SOME signal now
+REWARD_NEW_UNIQUE_TOOL   =  0.05  # first time calling a tool type — reward exploration
+REWARD_RELEVANT_TOOL     =  0.03  # tool is in the required group for this tier — extra bonus
+REWARD_REPEAT_CALL       = -0.02  # exact same params called again — punish lazy repetition
+REWARD_TOOL_ERROR        = -0.05  # schema/param error — you messed up the tool call
+REWARD_STEP_PENALTY      = -0.02  # every step costs a little — encourages efficiency
+REWARD_TIMEOUT_PENALTY   = -0.30  # no verdict in time — you took too long
+
+# Max steps per tier — the more logs, the more steps you get
 MAX_STEPS: dict[str, int] = {
-    "Easy":   20,   # ~50 logs
-    "Medium": 28,   # ~100 logs
-    "Hard":   40,   # ~200 logs
+    "Easy":   20,   # ~50 logs, should be solvable in 6 steps
+    "Medium": 28,   # ~100 logs, needs more digging
+    "Hard":   40,   # ~200 logs across multiple hosts — this is the real deal
 }
 MAX_STEPS_DEFAULT = 28
 
 _DATA_DIR = Path("data").resolve()
 _DB_PATH  = _DATA_DIR / "triage_scenarios.db"
 
+# These are the investigation tools (everything except submit/backup)
+# Used to check if the agent is actually investigating vs just submitting
 INVESTIGATION_TOOLS = [t for t in ToolName if t not in (
     ToolName.SUBMIT_VERDICT, ToolName.TRIGGER_BACKUP
 )]
 ALL_AVAILABLE_TOOLS = [t for t in ToolName if t != ToolName.SUBMIT_VERDICT] + [ToolName.SUBMIT_VERDICT]
+
+# Required tool groups per tier — if the agent uses at least one from each
+# group, they've done a proper investigation. Used for the relevance bonus.
+# This mirrors what the grader uses in server/grader.py REQUIRED_TOOLS.
+REQUIRED_TOOL_GROUPS: dict[str, list[set[str]]] = {
+    "Easy":   [
+        {"query_logs", "analyze_process", "get_host_summary"},
+    ],
+    "Medium": [
+        {"analyze_process", "get_host_summary"},
+        {"check_ip_reputation", "check_file_hash", "query_logs"},
+    ],
+    "Hard":   [
+        {"analyze_process", "get_host_summary"},
+        {"check_ip_reputation", "check_file_hash"},
+        {"query_logs"},
+    ],
+}
 
 
 # ---------------------------------------------------------------------------
@@ -127,7 +154,7 @@ def _load_incident(conn: sqlite3.Connection, tier_filter: str | None) -> dict[st
         raise RuntimeError("incident_bundles table is empty. Run data/build_incidents.py first.")
 
     cols = ["id", "incident_id", "alert_summary", "difficulty_tier",
-            "is_malicious", "attack_type", "primary_host", "affected_hosts", "log_ids"]
+            "is_malicious", "attack_type", "primary_host", "affected_hosts", "log_ids", "threat_context"]
     d = dict(zip(cols, row))
     d["affected_hosts"] = json.loads(d["affected_hosts"])
     d["log_ids"]        = json.loads(d["log_ids"])
@@ -194,13 +221,34 @@ class SocLogTriageEnvironment(Environment):
             "max_steps":         max_steps,
             "tools_invoked":     [],
             "backup_hosts":      [],        # hosts for which trigger_backup was called
+            "isolated_hosts":    [],        # active defense containment 
+            "blocked_ips":       [],
+            "killed_processes":  [],
             "verdict_submitted": False,
             "final_verdict":     None,
             "final_attack_type": None,
             "final_affected_hosts": [],
             "cumulative_reward": 0.0,
             "done":              False,
+            "critical_failure":  False,
+            "logs_wiped":        False,
+            "network_graph":     {},
         }
+        
+        # Build logical subnet graph (Phase 6)
+        all_hosts = list(set([incident["primary_host"]] + incident.get("affected_hosts", [])))
+        if len(all_hosts) > 1:
+            # Create a simple line graph / token ring representation just to simulate lateral required paths
+            graph = {}
+            for i, h in enumerate(all_hosts):
+                neighbors = []
+                if i > 0:
+                    neighbors.append(all_hosts[i-1])
+                if i < len(all_hosts) - 1:
+                    neighbors.append(all_hosts[i+1])
+                graph[h] = neighbors
+            ep["network_graph"] = graph
+            
         self._episodes[episode_id] = ep
         self._current_episode_id   = episode_id
         return ep
@@ -228,6 +276,7 @@ class SocLogTriageEnvironment(Environment):
         return LogTriageObservation(
             incident_id=inc["incident_id"],
             alert_summary=inc["alert_summary"],
+            threat_context=inc.get("threat_context"),
             host_count=len(inc["affected_hosts"]),
             log_count=len(ep["log_ids"]),
             primary_host=inc["primary_host"],
@@ -297,6 +346,12 @@ class SocLogTriageEnvironment(Environment):
             difficulty_tier=tier,
             tools_used=[t.value for t in ep["tools_invoked"]],
             backup_triggered_hosts=list(ep["backup_hosts"]),
+            isolated_hosts=list(ep.get("isolated_hosts", [])),
+            blocked_ips=list(ep.get("blocked_ips", [])),
+            killed_processes=list(ep.get("killed_processes", [])),
+            critical_failure=ep.get("critical_failure", False),
+            logs_wiped=ep.get("logs_wiped", False),
+            network_graph=ep.get("network_graph", {}),
             verdict_submitted=True,
             final_verdict=agent_verdict,
             final_attack_type=agent_attack_type,
@@ -394,24 +449,108 @@ class SocLogTriageEnvironment(Environment):
             params = dict(action.params)
 
             try:
-                tool_result = run_tool(
-                    tool_used.value, params,
-                    db_conn=self._conn,
-                    log_ids=ep["log_ids"],
-                )
-                is_new = tool_used not in ep["tools_invoked"]
-                ep["tools_invoked"].append(tool_used)
-                tool_reward = REWARD_TOOL_SUCCESS if is_new else 0.0
+                # --- PHASE 5: SENSOR TAMPERING ---
+                if ep["incident"]["is_malicious"] and ep["step_count"] == 8 and ep["incident"]["difficulty_tier"] == "Hard":
+                    ep["logs_wiped"] = True
+                
+                if tool_used == ToolName.QUERY_LOGS and ep["logs_wiped"]:
+                    tool_result = {
+                        "query": params.get("query", ""),
+                        "matches": [],
+                        "total_found": 0,
+                        "query_time_ms": 12,
+                        "note": "[WARNING] SENSOR TAMPERING DETECTED: The Windows Event Logs on the target host appear to have been maliciously cleared (e.g. via wevtutil cl System). It is highly probable that persistence/evasion has occurred. You must pivot to memory forensics or network IOCs."
+                    }
+                else:
+                    tool_result = run_tool(
+                        tool_used.value, params,
+                        db_conn=self._conn,
+                        log_ids=ep["log_ids"],
+                        network_graph=ep.get("network_graph", {}),
+                    )
 
-                # Track backup calls
+                # --- Dense per-step reward logic ---
+                # I want the agent to get signal every step, not just at the end.
+                # Three layers: (1) new unique tool, (2) relevant tool group,
+                # (3) punishment for repeating yourself.
+
+                is_new_tool_type  = tool_used not in ep["tools_invoked"]
+                # Check if exact same tool+params was already called before
+                call_signature    = f"{tool_used.value}:{json.dumps(params, sort_keys=True)}"
+                is_exact_repeat   = call_signature in ep.get("call_signatures", [])
+
+                tool_reward = 0.0
+
+                if is_exact_repeat:
+                    # Calling the exact same thing twice — agent is just spinning
+                    tool_reward += REWARD_REPEAT_CALL
+                    info["repeat_call_penalty"] = REWARD_REPEAT_CALL
+                elif is_new_tool_type:
+                    # First time using this tool type — reward the exploration
+                    tool_reward += REWARD_NEW_UNIQUE_TOOL
+                    info["new_tool_bonus"] = REWARD_NEW_UNIQUE_TOOL
+
+                    # Extra bonus if this tool is in a required group for this tier
+                    # (i.e., the agent is actually doing the right kind of investigation)
+                    tier_str     = ep["incident"].get("difficulty_tier", "Hard")
+                    req_groups   = REQUIRED_TOOL_GROUPS.get(tier_str, [])
+                    in_req_group = any(
+                        tool_used.value in grp for grp in req_groups
+                    )
+                    if in_req_group:
+                        tool_reward += REWARD_RELEVANT_TOOL
+                        info["relevance_bonus"] = REWARD_RELEVANT_TOOL
+
+                # Track tool usage and call signatures
+                ep["tools_invoked"].append(tool_used)
+                ep.setdefault("call_signatures", []).append(call_signature)
+
+                # Track backup calls specifically
                 if tool_used == ToolName.TRIGGER_BACKUP:
                     host = params.get("host", "")
                     if host and host not in ep["backup_hosts"]:
                         ep["backup_hosts"].append(host)
+                
+                # Active Defense Containment Tracking
+                elif tool_used == ToolName.ISOLATE_HOST:
+                    host = params.get("host", "")
+                    if host and host not in ep["isolated_hosts"]:
+                        ep["isolated_hosts"].append(host)
+                        tool_reward += 0.05 # Bonus for containment action
+                        
+                elif tool_used == ToolName.BLOCK_IP:
+                    ip = params.get("ip", "")
+                    if ip and ip not in ep["blocked_ips"]:
+                        ep["blocked_ips"].append(ip)
+                        tool_reward += 0.05
+                        
+                elif tool_used == ToolName.KILL_PROCESS:
+                    proc = params.get("process_name", "")
+                    if proc and proc not in ep["killed_processes"]:
+                        ep["killed_processes"].append(proc)
+                        tool_reward += 0.05
 
                 reward += tool_reward
                 ep["cumulative_reward"] += tool_reward
-                info["tool_reward"] = tool_reward
+                info["tool_reward"] = round(tool_reward, 4)
+                
+                # --- PHASE 4: THE ATTACKER CLOCK ---
+                # On Hard malicious incidents, if the agent exceeds 12 steps without containing
+                # the threat, the simulated attacker encrypts the drive or exfiltrates the data.
+                # Only applies to Hard tier \u2014 Easy/Medium give the agent more breathing room.
+                if (ep["incident"]["is_malicious"]
+                        and ep["incident"].get("difficulty_tier") == "Hard"
+                        and ep["step_count"] >= 12):
+                    is_contained = bool(ep["isolated_hosts"] or ep["blocked_ips"] or ep["killed_processes"])
+                    if not is_contained:
+                        ep["critical_failure"] = True
+                        ep["done"] = True
+                        done = True
+                        reward = -1.0 # massive penalty
+                        info["attacker_clock"] = "expired"
+                        error_msg = "[CRITICAL FAILURE] The attacker successfully completed their objective because you failed to contain them within 12 steps. Episode terminated."
+                        obs = self._build_observation(ep, tool_used=tool_used, tool_result=tool_result, reward=reward, success=False, error_message=error_msg)
+                        return StepResult(observation=obs, reward=reward, done=done, info=info)
 
             except (ValueError, KeyError) as exc:
                 err_msg = str(exc)
@@ -462,6 +601,12 @@ class SocLogTriageEnvironment(Environment):
             difficulty_tier=tier,
             tools_used=[t.value for t in ep["tools_invoked"]],
             backup_triggered_hosts=list(ep["backup_hosts"]),
+            isolated_hosts=list(ep.get("isolated_hosts", [])),
+            blocked_ips=list(ep.get("blocked_ips", [])),
+            killed_processes=list(ep.get("killed_processes", [])),
+            critical_failure=ep.get("critical_failure", False),
+            logs_wiped=ep.get("logs_wiped", False),
+            network_graph=ep.get("network_graph", {}),
             verdict_submitted=ep["verdict_submitted"],
             final_verdict=ep["final_verdict"],
             final_attack_type=ep["final_attack_type"],

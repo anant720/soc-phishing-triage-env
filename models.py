@@ -57,6 +57,12 @@ class ToolName(str, Enum):
     CHECK_FILE_HASH     = "check_file_hash"
     GET_HOST_SUMMARY    = "get_host_summary"
     TRIGGER_BACKUP      = "trigger_backup"
+    
+    # Active Defense Containment Tools
+    ISOLATE_HOST        = "isolate_host"
+    BLOCK_IP            = "block_ip"
+    KILL_PROCESS        = "kill_process"
+    
     SUBMIT_VERDICT      = "submit_verdict"
 
     @classmethod
@@ -71,6 +77,8 @@ class AttackType(str, Enum):
     LATERAL_MOVEMENT = "lateral_movement"
     PERSISTENCE      = "persistence"
     DATA_EXFIL       = "data_exfil"
+    DNS_EXFIL        = "dns_exfil"
+    CRED_DUMPING     = "credential_dumping"
     BENIGN           = "benign"      # used internally; not a valid submit_verdict attack_type
 
 
@@ -100,6 +108,9 @@ _REQUIRED_PARAMS: dict[str, list[str]] = {
     "check_file_hash":     ["hash"],
     "get_host_summary":    ["host"],
     "trigger_backup":      ["host"],
+    "isolate_host":        ["host"],
+    "block_ip":            ["ip"],
+    "kill_process":        ["host", "process_name"],
     "submit_verdict":      ["verdict"],
 }
 
@@ -257,6 +268,7 @@ class HostSummaryResult(BaseModel):
     processes_seen: list[str]
     ips_contacted:  list[str]
     domains_contacted: list[str]
+    connected_subnets: list[str] = Field(default_factory=list, description="Adjacent hosts mapped in the subnet graph.")
     sample_logs:    list[LogEntry] = Field(default_factory=list)
 
 
@@ -267,6 +279,32 @@ class BackupResult(BaseModel):
     backup_id: str
     timestamp: str
     message:   str = ""
+
+
+class IsolateHostResult(BaseModel):
+    """Output of isolate_host."""
+    host:      str
+    status:    str     # "isolated" | "already_isolated" | "failed"
+    timestamp: str
+    message:   str = ""
+
+
+class BlockIPResult(BaseModel):
+    """Output of block_ip."""
+    ip:        str
+    status:    str     # "blocked" | "already_blocked"
+    rule_id:   str
+    timestamp: str
+    message:   str = ""
+
+
+class KillProcessResult(BaseModel):
+    """Output of kill_process."""
+    host:         str
+    process_name: str
+    status:       str  # "killed" | "not_found"
+    timestamp:    str
+    message:      str = ""
 
 
 # ===========================================================================
@@ -285,6 +323,9 @@ class LogTriageObservation(Observation):
     # ── Incident metadata (always present) ────────────────────────────────
     incident_id:    str
     alert_summary:  str  = Field(..., description="One-line SIEM alert that triggered this episode.")
+    # Real SOCs always have some threat intel or context attached to an alert, 
+    # so giving the agent this field makes the environment way more realistic.
+    threat_context: str | None = Field(default=None, description="Optional high-level threat intel or campaign context.")
     host_count:     int  = Field(..., description="Number of hosts in this incident bundle.")
     log_count:      int  = Field(..., description="Total log entries in this incident bundle.")
     primary_host:   str  = Field(..., description="Host where the alert originated.")
@@ -352,6 +393,13 @@ class LogTriageState(State):
     # ── Agent decisions ───────────────────────────────────────────────────
     tools_used:          list[str]          = Field(default_factory=list)
     backup_triggered_hosts: list[str]       = Field(default_factory=list)
+    isolated_hosts:         list[str]       = Field(default_factory=list)
+    blocked_ips:            list[str]       = Field(default_factory=list)
+    killed_processes:       list[str]       = Field(default_factory=list)
+    critical_failure:       bool            = False
+    logs_wiped:             bool            = False
+    network_graph:          dict[str, list[str]] = Field(default_factory=dict)
+    
     verdict_submitted:   bool               = False
     final_verdict:       LogVerdict | None  = None
     final_attack_type:   AttackType | None  = None

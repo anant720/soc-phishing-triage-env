@@ -1,24 +1,35 @@
 """
-EnvClient wrapper for the SOC Triage Environment.
+EnvClient wrapper for the SOC Log Triage Environment.
 
-Provides both async (recommended) and sync interfaces following the
-standard OpenEnv EnvClient pattern.
+Follows the OpenEnv Module 4 EnvClient pattern:
+  - Subclasses EnvClient[LogTriageAction, LogTriageObservation, LogTriageState]
+  - Implements three abstract methods: _step_payload, _parse_result, _parse_state
+  - Supports both async (recommended) and sync usage
 
 Async usage::
 
-    async with SocTriageEnv(base_url="http://localhost:8000") as env:
-        obs  = await env.reset()
-        obs  = await env.analyze_headers(obs.email_id)
-        obs  = await env.lookup_threat_intel("evil.com")
-        obs  = await env.sandbox_url("http://evil.com/login")
-        obs  = await env.whois_lookup("evil.com")
-        result = await env.submit_verdict(Verdict.PHISHING)
+    async with SocTriageEnv(base_url="http://localhost:7860") as env:
+        obs  = await env.reset(tier_filter="Easy")
+        result = await env.step(LogTriageAction(
+            command="query_logs", params={"query": "powershell"}
+        ))
+        result = await env.step(LogTriageAction(
+            command="trigger_backup",
+            params={"host": "DESKTOP-X9Y8Z7"}
+        ))
+        result = await env.step(LogTriageAction(
+            command="submit_verdict",
+            params={"verdict": "malicious", "attack_type": "c2_beacon",
+                    "affected_hosts": ["DESKTOP-X9Y8Z7"]}
+        ))
 
 Sync usage::
 
-    with SocTriageEnv(base_url="http://localhost:8000").sync() as env:
+    with SocTriageEnv(base_url="http://localhost:7860").sync() as env:
         obs = env.reset()
-        result = env.submit_verdict(Verdict.BENIGN)
+        result = env.step(LogTriageAction(
+            command="query_logs", params={"query": "powershell"}
+        ))
 """
 
 from __future__ import annotations
@@ -30,45 +41,55 @@ from typing import Any
 import httpx
 
 from models import (
+    LogTriageAction,
+    LogTriageObservation,
+    LogTriageState,
+    LogVerdict,
     ToolName,
-    TriageAction,
-    TriageObservation,
-    TriageState,
-    Verdict,
 )
 
 # ---------------------------------------------------------------------------
 # Try to import openenv EnvClient; fall back to a minimal HTTP shim.
 # ---------------------------------------------------------------------------
 try:
-    from openenv.core.env_client import EnvClient  # type: ignore
+    from openenv.core.env_client import EnvClient          # type: ignore
+    from openenv.core.client_types import StepResult       # type: ignore
     _HAS_OPENENV = True
 except ImportError:
     _HAS_OPENENV = False
 
-    class EnvClient:  # type: ignore  # pragma: no cover
-        """Minimal shim when openenv-core is not installed."""
+    class StepResult:                                       # type: ignore  # pragma: no cover
+        """Minimal shim for StepResult when openenv-core is not installed."""
+        def __init__(self, observation: Any, reward: Any, done: bool, info: dict | None = None):
+            self.observation = observation
+            self.reward = reward
+            self.done = done
+            self.info = info or {}
+
+    class EnvClient:                                        # type: ignore  # pragma: no cover
+        """Minimal HTTP shim when openenv-core is not installed."""
         def __init__(self, base_url: str, **kwargs: Any) -> None:
             self._base_url = base_url.rstrip("/")
-            self._client: httpx.AsyncClient | None = None
+            self._http: httpx.AsyncClient | None = None
 
         async def __aenter__(self) -> "EnvClient":
-            self._client = httpx.AsyncClient(base_url=self._base_url, timeout=30.0)
+            self._http = httpx.AsyncClient(base_url=self._base_url, timeout=60.0)
             return self
 
         async def __aexit__(self, *_: Any) -> None:
-            if self._client:
-                await self._client.aclose()
+            if self._http:
+                await self._http.aclose()
+                self._http = None
 
         async def _post(self, path: str, json: dict | None = None) -> dict[str, Any]:
-            assert self._client is not None
-            resp = await self._client.post(path, json=json or {})
+            assert self._http is not None
+            resp = await self._http.post(path, json=json or {})
             resp.raise_for_status()
             return resp.json()
 
         async def _get(self, path: str) -> dict[str, Any]:
-            assert self._client is not None
-            resp = await self._client.get(path)
+            assert self._http is not None
+            resp = await self._http.get(path)
             resp.raise_for_status()
             return resp.json()
 
@@ -77,23 +98,30 @@ except ImportError:
 
 
 # ===========================================================================
-# SocTriageEnv — Main Client
+# SocTriageEnv — Main Client (OpenEnv EnvClient subclass)
 # ===========================================================================
 
 class SocTriageEnv(EnvClient):  # type: ignore
     """
-    OpenEnv client for the SOC Triage Environment.
+    OpenEnv client for the SOC Log Triage Environment.
+
+    Implements the three-method OpenEnv EnvClient interface:
+      - _step_payload(action)  → JSON dict to POST to /step
+      - _parse_result(payload) → StepResult from /step response
+      - _parse_state(payload)  → LogTriageState from /state response
 
     Parameters
     ----------
     base_url:
-        URL of the running FastAPI server, e.g. ``"http://localhost:8000"``.
+        URL of the running FastAPI server, e.g. ``"http://localhost:7860"``.
     """
 
-    action_type      = TriageAction
-    observation_type = TriageObservation
+    # OpenEnv type contract
+    action_type      = LogTriageAction
+    observation_type = LogTriageObservation
+    state_type       = LogTriageState
 
-    def __init__(self, base_url: str = "http://localhost:8000", **kwargs: Any) -> None:
+    def __init__(self, base_url: str = "http://localhost:7860", **kwargs: Any) -> None:
         super().__init__(base_url=base_url, **kwargs)
         self._base_url = base_url.rstrip("/")
         self._http: httpx.AsyncClient | None = None
@@ -103,7 +131,7 @@ class SocTriageEnv(EnvClient):  # type: ignore
     # ------------------------------------------------------------------
 
     async def __aenter__(self) -> "SocTriageEnv":
-        self._http = httpx.AsyncClient(base_url=self._base_url, timeout=30.0)
+        self._http = httpx.AsyncClient(base_url=self._base_url, timeout=60.0)
         return self
 
     async def __aexit__(self, *_: Any) -> None:
@@ -112,79 +140,136 @@ class SocTriageEnv(EnvClient):  # type: ignore
             self._http = None
 
     # ------------------------------------------------------------------
+    # OpenEnv EnvClient abstract method implementations
+    # ------------------------------------------------------------------
+
+    def _step_payload(self, action: LogTriageAction) -> dict[str, Any]:
+        """Serialize action to the JSON payload expected by POST /step."""
+        payload = action.model_dump()
+        # Ensure command is the canonical key (server accepts both 'command' and 'tool')
+        if "tool" in payload and "command" not in payload:
+            payload["command"] = payload.pop("tool")
+        return payload
+
+    def _parse_result(self, payload: dict[str, Any]) -> "StepResult":
+        """Parse the /step response into a StepResult."""
+        obs_data = payload.get("observation", {})
+        obs = LogTriageObservation.model_validate(obs_data) if obs_data else None
+        return StepResult(
+            observation=obs,
+            reward=payload.get("reward"),
+            done=payload.get("done", False),
+            info=payload.get("info", {}),
+        )
+
+    def _parse_state(self, payload: dict[str, Any]) -> LogTriageState:
+        """Parse the /state response into a LogTriageState."""
+        return LogTriageState.model_validate(payload)
+
+    # ------------------------------------------------------------------
     # Internal HTTP helpers
     # ------------------------------------------------------------------
 
-    async def _post_raw(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _http_post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         assert self._http is not None, "Client not started. Use `async with SocTriageEnv(...) as env:`"
         resp = await self._http.post(path, json=payload)
         resp.raise_for_status()
         return resp.json()
 
-    async def _get_raw(self, path: str) -> dict[str, Any]:
+    async def _http_get(self, path: str) -> dict[str, Any]:
         assert self._http is not None
         resp = await self._http.get(path)
         resp.raise_for_status()
         return resp.json()
 
     # ------------------------------------------------------------------
-    # Core OpenEnv interface
+    # Core OpenEnv interface (HTTP-backed)
     # ------------------------------------------------------------------
 
-    async def reset(self) -> TriageObservation:
-        """Start a new episode and return the initial observation."""
-        data = await self._post_raw("/reset", {})
-        return TriageObservation.model_validate(data)
+    async def reset(self, tier_filter: str | None = None) -> LogTriageObservation:
+        """Start a new episode. Optionally filter by tier: Easy | Medium | Hard."""
+        qs = f"?tier_filter={tier_filter}" if tier_filter else ""
+        data = await self._http_post(f"/reset{qs}", {})
+        return LogTriageObservation.model_validate(data)
 
-    async def step(self, action: TriageAction) -> dict[str, Any]:
-        """Execute one action. Returns the raw StepResponse dict."""
-        payload = action.model_dump()
-        # Convert enums to their string values for JSON serialisation
-        payload["tool"] = action.tool.value
-        result = await self._post_raw("/step", payload)
-        # Parse the nested observation
-        if "observation" in result:
-            result["observation"] = TriageObservation.model_validate(result["observation"])
-        return result
+    async def step(self, action: LogTriageAction) -> StepResult:
+        """Execute one action. Returns StepResult(observation, reward, done, info)."""
+        payload = self._step_payload(action)
+        result  = await self._http_post("/step", payload)
+        return self._parse_result(result)
 
-    async def state(self) -> TriageState:
-        """Return the current episode state."""
-        data = await self._get_raw("/state")
-        return TriageState.model_validate(data)
+    async def state(self) -> LogTriageState:
+        """Return the current episode state (ground truth including expected verdict)."""
+        data = await self._http_get("/state")
+        return self._parse_state(data)
+
+    async def grader(self) -> dict[str, Any]:
+        """Return the deterministic grader score and breakdown for the current episode."""
+        return await self._http_get("/grader")
+
+    async def tasks(self) -> dict[str, Any]:
+        """Return task descriptions and action/observation schemas."""
+        return await self._http_get("/tasks")
+
+    async def health(self) -> dict[str, Any]:
+        """Check server health."""
+        return await self._http_get("/health")
 
     # ------------------------------------------------------------------
-    # Convenience helper methods
+    # Convenience helpers (log-triage domain)
     # ------------------------------------------------------------------
 
-    async def analyze_headers(self, email_id: str) -> dict[str, Any]:
-        """Invoke the email header analyzer tool."""
+    async def query_logs(self, query: str) -> StepResult:
+        """Keyword search over the incident's Sysmon log bundle."""
         return await self.step(
-            TriageAction(tool=ToolName.ANALYZE_HEADERS, parameters={"email_id": email_id})
+            LogTriageAction(command=ToolName.QUERY_LOGS, params={"query": query})
         )
 
-    async def lookup_threat_intel(self, domain: str) -> dict[str, Any]:
-        """Look up a domain in the threat-intelligence database."""
+    async def analyze_process(self, process_name: str) -> StepResult:
+        """Get all log entries for a given process name across all hosts."""
         return await self.step(
-            TriageAction(tool=ToolName.LOOKUP_THREAT_INTEL, parameters={"domain": domain})
+            LogTriageAction(command=ToolName.ANALYZE_PROCESS, params={"process_name": process_name})
         )
 
-    async def sandbox_url(self, url: str) -> dict[str, Any]:
-        """Detonate a URL in the simulated sandbox."""
+    async def check_ip_reputation(self, ip: str) -> StepResult:
+        """Look up an IP address in the threat-intelligence database."""
         return await self.step(
-            TriageAction(tool=ToolName.SANDBOX_URL, parameters={"url": url})
+            LogTriageAction(command=ToolName.CHECK_IP_REPUTATION, params={"ip": ip})
         )
 
-    async def whois_lookup(self, domain: str) -> dict[str, Any]:
-        """Query WHOIS registration data for a domain."""
+    async def check_file_hash(self, hash_value: str) -> StepResult:
+        """Look up a file hash (SHA-256 or MD5) in the IOC database."""
         return await self.step(
-            TriageAction(tool=ToolName.WHOIS_LOOKUP, parameters={"domain": domain})
+            LogTriageAction(command=ToolName.CHECK_FILE_HASH, params={"hash": hash_value})
         )
 
-    async def submit_verdict(self, verdict: Verdict | str) -> dict[str, Any]:
+    async def get_host_summary(self, host: str) -> StepResult:
+        """List all distinct processes, IPs, and domains active on a specific host."""
+        return await self.step(
+            LogTriageAction(command=ToolName.GET_HOST_SUMMARY, params={"host": host})
+        )
+
+    async def trigger_backup(self, host: str) -> StepResult:
+        """Trigger emergency snapshot of a compromised host."""
+        return await self.step(
+            LogTriageAction(command=ToolName.TRIGGER_BACKUP, params={"host": host})
+        )
+
+    async def submit_verdict(
+        self,
+        verdict: LogVerdict | str,
+        attack_type: str | None = None,
+        affected_hosts: list[str] | None = None,
+    ) -> StepResult:
         """Submit the final triage verdict and end the episode."""
-        v = verdict.value if isinstance(verdict, Verdict) else verdict
+        v = verdict.value if isinstance(verdict, LogVerdict) else verdict
+        params: dict[str, Any] = {"verdict": v}
+        if attack_type:
+            params["attack_type"] = attack_type
+        if affected_hosts:
+            params["affected_hosts"] = affected_hosts
         return await self.step(
-            TriageAction(tool=ToolName.SUBMIT_VERDICT, parameters={"verdict": v})
+            LogTriageAction(command=ToolName.SUBMIT_VERDICT, params=params)
         )
 
     # ------------------------------------------------------------------
@@ -207,7 +292,8 @@ class _SyncWrapper:
     Usage::
 
         with SocTriageEnv(base_url="...").sync() as env:
-            obs = env.reset()
+            obs = env.reset(tier_filter="Easy")
+            result = env.query_logs("powershell")
     """
 
     def __init__(self, client: SocTriageEnv) -> None:
@@ -225,26 +311,50 @@ class _SyncWrapper:
     def _run(self, coro: Any) -> Any:
         return self._loop.run_until_complete(coro)
 
-    def reset(self) -> TriageObservation:
-        return self._run(self._client.reset())
+    # Core interface
+    def reset(self, tier_filter: str | None = None) -> LogTriageObservation:
+        return self._run(self._client.reset(tier_filter=tier_filter))
 
-    def step(self, action: TriageAction) -> dict[str, Any]:
+    def step(self, action: LogTriageAction) -> "StepResult":
         return self._run(self._client.step(action))
 
-    def state(self) -> TriageState:
+    def state(self) -> LogTriageState:
         return self._run(self._client.state())
 
-    def analyze_headers(self, email_id: str) -> dict[str, Any]:
-        return self._run(self._client.analyze_headers(email_id))
+    def grader(self) -> dict[str, Any]:
+        return self._run(self._client.grader())
 
-    def lookup_threat_intel(self, domain: str) -> dict[str, Any]:
-        return self._run(self._client.lookup_threat_intel(domain))
+    def tasks(self) -> dict[str, Any]:
+        return self._run(self._client.tasks())
 
-    def sandbox_url(self, url: str) -> dict[str, Any]:
-        return self._run(self._client.sandbox_url(url))
+    def health(self) -> dict[str, Any]:
+        return self._run(self._client.health())
 
-    def whois_lookup(self, domain: str) -> dict[str, Any]:
-        return self._run(self._client.whois_lookup(domain))
+    # Convenience helpers
+    def query_logs(self, query: str) -> "StepResult":
+        return self._run(self._client.query_logs(query))
 
-    def submit_verdict(self, verdict: Verdict | str) -> dict[str, Any]:
-        return self._run(self._client.submit_verdict(verdict))
+    def analyze_process(self, process_name: str) -> "StepResult":
+        return self._run(self._client.analyze_process(process_name))
+
+    def check_ip_reputation(self, ip: str) -> "StepResult":
+        return self._run(self._client.check_ip_reputation(ip))
+
+    def check_file_hash(self, hash_value: str) -> "StepResult":
+        return self._run(self._client.check_file_hash(hash_value))
+
+    def get_host_summary(self, host: str) -> "StepResult":
+        return self._run(self._client.get_host_summary(host))
+
+    def trigger_backup(self, host: str) -> "StepResult":
+        return self._run(self._client.trigger_backup(host))
+
+    def submit_verdict(
+        self,
+        verdict: "LogVerdict | str",
+        attack_type: str | None = None,
+        affected_hosts: list[str] | None = None,
+    ) -> "StepResult":
+        return self._run(self._client.submit_verdict(
+            verdict=verdict, attack_type=attack_type, affected_hosts=affected_hosts
+        ))

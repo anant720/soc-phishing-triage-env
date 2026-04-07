@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "soc-triage-env"
 version = "0.1.0"
-description = "Autonomous SOC Phishing Triage Environment — OpenEnv hackathon submission"
+description = "Autonomous SOC Endpoint Log Triage Environment — OpenEnv Round 1 Hackathon submission"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

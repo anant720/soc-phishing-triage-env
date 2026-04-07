@@ -1,18 +1,35 @@
-ARG BASE_IMAGE=openenv-base:latest
-FROM ${BASE_IMAGE}
+# HF Spaces / OpenEnv Docker build — Server-only Dockerfile
+# Uses standard public python:3.11-slim base (replaces the broken openenv-base:latest)
+FROM python:3.11-slim
 
-# We need the source code installed into the container
-COPY requirements.txt /tmp/
-RUN pip install --no-cache-dir -r /tmp/requirements.txt && rm /tmp/requirements.txt
+# System deps
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# Copy the entire repository into /app
-COPY . /app/
-WORKDIR /app
+# Create non-root user
+RUN useradd -m -u 1000 user
+USER user
+ENV HOME=/home/user \
+    PATH=/home/user/.local/bin:$PATH
 
-# Ensure we have the local package context
-ENV PYTHONPATH=/app/src:$PYTHONPATH
+WORKDIR /home/user/app
 
-HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-  CMD curl -f http://localhost:8000/health || exit 1
+# Install Python deps first for better layer caching
+COPY --chown=user requirements.txt ./
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r requirements.txt
 
-CMD ["uvicorn", "soc_triage_env.server.app:app", "--host", "0.0.0.0", "--port", "8000"]
+# Copy the full project
+COPY --chown=user . .
+
+# Python module resolution — ensures 'import server.app' works
+ENV PYTHONPATH=/home/user/app
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -f http://localhost:7860/health || exit 1
+
+EXPOSE 7860
+ENV PORT=7860
+
+CMD ["uvicorn", "server.app:app", "--host", "0.0.0.0", "--port", "7860"]

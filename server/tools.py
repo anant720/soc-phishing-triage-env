@@ -24,6 +24,9 @@ from models import (
     LogEntry,
     ProcessTreeNode,
     QueryLogsResult,
+    IsolateHostResult,
+    BlockIPResult,
+    KillProcessResult,
 )
 
 # Keep is_malicious out of everything the agent sees
@@ -168,7 +171,7 @@ def _check_file_hash(params: dict[str, Any],
 
 
 def _get_host_summary(params: dict[str, Any], db_conn: sqlite3.Connection,
-                       log_ids: list[int]) -> dict[str, Any]:
+                       log_ids: list[int], network_graph: dict[str, list[str]] | None = None) -> dict[str, Any]:
     """Return a summary of all activity on a specific host within this incident."""
     host = str(params.get("host", "")).strip()
     if not host:
@@ -200,6 +203,8 @@ def _get_host_summary(params: dict[str, Any], db_conn: sqlite3.Connection,
             ips.append(e.target_ip)
         if e.target_domain and e.target_domain not in domains:
             domains.append(e.target_domain)
+            
+    graph = network_graph or {}
 
     return HostSummaryResult(
         host=host,
@@ -208,6 +213,7 @@ def _get_host_summary(params: dict[str, Any], db_conn: sqlite3.Connection,
         processes_seen=processes[:20],
         ips_contacted=ips[:10],
         domains_contacted=domains[:10],
+        connected_subnets=graph.get(host, []),
         sample_logs=entries[:8],
     ).model_dump()
 
@@ -228,6 +234,51 @@ def _trigger_backup(params: dict[str, Any],
     ).model_dump()
 
 
+def _isolate_host(params: dict[str, Any]) -> dict[str, Any]:
+    """Simulate cutting off a host from the network."""
+    host = str(params.get("host", "")).strip()
+    if not host:
+        raise ValueError("'host' parameter is required.")
+    
+    return IsolateHostResult(
+        host=host,
+        status="isolated",
+        timestamp=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        message=f"Host {host} has been successfully isolated and contained off-network.",
+    ).model_dump()
+
+
+def _block_ip(params: dict[str, Any]) -> dict[str, Any]:
+    """Simulate blocking an IP address at the firewall."""
+    ip = str(params.get("ip", "")).strip()
+    if not ip:
+        raise ValueError("'ip' parameter is required.")
+        
+    return BlockIPResult(
+        ip=ip,
+        status="blocked",
+        rule_id=f"FW_{uuid.uuid4().hex[:8].upper()}",
+        timestamp=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        message=f"IP {ip} is now blocked on all perimeter firewalls.",
+    ).model_dump()
+
+
+def _kill_process(params: dict[str, Any]) -> dict[str, Any]:
+    """Simulate force killing a specific process on a given host."""
+    host = str(params.get("host", "")).strip()
+    proc = str(params.get("process_name", "")).strip()
+    if not host or not proc:
+        raise ValueError("'host' and 'process_name' parameters are required.")
+        
+    return KillProcessResult(
+        host=host,
+        process_name=proc,
+        status="killed",
+        timestamp=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        message=f"Process {proc} sent SIGKILL on {host}.",
+    ).model_dump()
+
+
 # ---------------------------------------------------------------------------
 # Public dispatch table
 # ---------------------------------------------------------------------------
@@ -237,6 +288,7 @@ def run_tool(
     params: dict[str, Any],
     db_conn: sqlite3.Connection,
     log_ids: list[int] | None = None,
+    network_graph: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     """
     Dispatch a tool call and return a serialisable dict result.
@@ -244,14 +296,18 @@ def run_tool(
     Raises ValueError on bad params (caught by environment.step() for -0.1 penalty).
     """
     log_ids = log_ids or []
+    graph = network_graph or {}
 
     dispatch = {
         "query_logs":          lambda: _query_logs(params, db_conn, log_ids),
         "analyze_process":     lambda: _analyze_process(params, db_conn, log_ids),
         "check_ip_reputation": lambda: _check_ip_reputation(params, db_conn),
         "check_file_hash":     lambda: _check_file_hash(params, db_conn),
-        "get_host_summary":    lambda: _get_host_summary(params, db_conn, log_ids),
+        "get_host_summary":    lambda: _get_host_summary(params, db_conn, log_ids, graph),
         "trigger_backup":      lambda: _trigger_backup(params, db_conn),
+        "isolate_host":        lambda: _isolate_host(params),
+        "block_ip":            lambda: _block_ip(params),
+        "kill_process":        lambda: _kill_process(params),
     }
 
     handler = dispatch.get(tool_name)
