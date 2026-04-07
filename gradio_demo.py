@@ -28,6 +28,13 @@ import httpx
 _FASTAPI_PORT = 8001
 _SERVER_URL   = f"http://localhost:{_FASTAPI_PORT}"
 
+# ---------------------------------------------------------------------------
+# API config — read from env vars (HF_TOKEN is primary per hackathon spec)
+# ---------------------------------------------------------------------------
+_DEFAULT_API_KEY  = os.environ.get("HF_TOKEN") or os.environ.get("OPENAI_API_KEY") or ""
+_DEFAULT_BASE_URL = os.environ.get("API_BASE_URL", "")
+_DEFAULT_MODEL    = os.environ.get("MODEL_NAME", "llama-3.1-8b-instant")
+
 
 def _find_free_port(start: int = 8001) -> int:
     import socket
@@ -233,8 +240,13 @@ def run_evaluation(
 ) -> Generator[str, None, None]:
     from openai import OpenAI
 
-    if not api_key.strip():
-        yield "⚠️ **Please enter your API key first.**"
+    # Resolve API config: UI fields override env vars
+    resolved_key  = api_key.strip()  or _DEFAULT_API_KEY
+    resolved_url  = base_url.strip() or _DEFAULT_BASE_URL or None
+    resolved_model = model_name.strip() or _DEFAULT_MODEL
+
+    if not resolved_key:
+        yield "⚠️ **Please enter your API key (or set HF_TOKEN env var).**"
         return
 
     try:
@@ -245,8 +257,8 @@ def run_evaluation(
         return
 
     client = OpenAI(
-        api_key=api_key.strip(),
-        base_url=base_url.strip() if base_url.strip() else None,
+        api_key=resolved_key,
+        base_url=resolved_url,
     )
 
     output    = ""
@@ -317,7 +329,7 @@ def run_evaluation(
         for attempt in range(4):
             try:
                 resp_llm = client.chat.completions.create(
-                    model=model_name,
+                    model=resolved_model,
                     messages=messages,
                     temperature=0.1,
                     max_tokens=600,
@@ -625,19 +637,20 @@ def build_ui() -> gr.Blocks:
 
                 api_key = gr.Textbox(
                     label="🔑 API Key",
-                    placeholder="sk-... (OpenAI) | gsk_... (Groq) | ollama (local)",
+                    value=_DEFAULT_API_KEY,  # pre-populated from HF_TOKEN env var
+                    placeholder="sk-... (OpenAI) | gsk_... (Groq) | set HF_TOKEN env var",
                     type="password",
                     info="OpenAI, Groq, Together, Ollama — any OpenAI-compatible endpoint",
                 )
                 base_url = gr.Textbox(
                     label="🌐 API Base URL",
-                    value="",
+                    value=_DEFAULT_BASE_URL,  # pre-populated from API_BASE_URL env var
                     placeholder="Blank = OpenAI. Groq: https://api.groq.com/openai/v1",
                     info="Ollama: http://localhost:11434/v1",
                 )
                 model_name = gr.Textbox(
                     label="🤖 Model",
-                    value="llama-3.1-8b-instant",
+                    value=_DEFAULT_MODEL,  # pre-populated from MODEL_NAME env var
                     placeholder="llama-3.1-8b-instant (Groq) / gpt-4o-mini / qwen2.5:7b",
                     info=(
                         "Groq free: llama-3.1-8b-instant (fastest, high limits) "

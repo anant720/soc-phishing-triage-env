@@ -40,18 +40,18 @@ load_dotenv()
 try:
     from openai import AsyncOpenAI
 except ImportError:
-    print("[ERROR] openai package not installed. Run: pip install openai")
+    print("[DEBUG] openai package not installed. Run: pip install openai", flush=True)
     sys.exit(1)
 
 import httpx
 
 # ---------------------------------------------------------------------------
-# Credentials
+# Credentials — HF_TOKEN is PRIMARY per hackathon spec [PS-L102]
 # ---------------------------------------------------------------------------
 OPENAI_API_KEY = (
-    os.getenv("OPENAI_API_KEY")
-    or os.getenv("HF_TOKEN")
-    or os.getenv("GROQ_API_KEY")
+    os.getenv("HF_TOKEN")          # primary — set by judge runner
+    or os.getenv("OPENAI_API_KEY") # fallback for local dev
+    or os.getenv("GROQ_API_KEY")   # legacy fallback
     or ""
 )
 API_BASE_URL = os.getenv("API_BASE_URL", "")
