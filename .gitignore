@@ -13,22 +13,36 @@ build/
 venv/
 env/
 
-# Secrets
+# Secrets & API keys — NEVER commit
 .env
+*.env.local
+*.env.*.local
 
 # IDE
 .vscode/
 .idea/
 *.swp
+*.swo
 
 # Pytest / coverage
 .pytest_cache/
 .coverage
 htmlcov/
+.mypy_cache/
 
 # Outputs / logs
 outputs/
 *.log
+*.jsonl
 
 # OS
 .DS_Store
+Thumbs.db
+
+# Scratch / local notes
+scratch/
+notes/
+*.tmp
+
+# LFS managed (large binary)
+# data/triage_scenarios.db tracked by Git LFS — do not ignore
